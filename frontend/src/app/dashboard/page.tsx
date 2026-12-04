@@ -1,0 +1,642 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+import api from "@/lib/api";
+import { useAuthStore } from "@/store/authStore";
+import {
+  Upload,
+  ShieldAlert,
+  CheckCircle2,
+  RefreshCw,
+  LogOut,
+  FileSpreadsheet,
+  Eye,
+  UserCog,
+  CreditCard,
+  Lock,
+  Smartphone,
+} from "lucide-react";
+import {
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  Tooltip,
+  ResponsiveContainer,
+  Cell,
+} from "recharts";
+
+interface DashboardSummary {
+  kpis: {
+    total_cases: number;
+    resolved_cases: number;
+    active_ptps: number;
+    verified_recovered_inr: number;
+    remaining_exposure_inr: number;
+  };
+  dpd_buckets: Record<string, number>;
+}
+
+interface CaseSummary {
+  case_id: string;
+  state: string;
+  priority_score: number;
+  priority_band: "LOW" | "MEDIUM" | "HIGH";
+  data_confidence: number;
+  recommended_channel: string;
+  loan: {
+    lender_loan_ref: string;
+    emi_amount: number;
+    overdue_amount: number;
+    dpd: number;
+    is_operational_default: boolean;
+  };
+  borrower: {
+    full_name: string;
+    pin_code: string;
+  };
+}
+
+interface CaseDetail {
+  case: {
+    id: string;
+    state: string;
+    version: number;
+  };
+  loan: {
+    lender_loan_ref: string;
+    emi_amount: number;
+    overdue_amount: number;
+  };
+  borrower: {
+    full_name: string;
+    pin_code: string;
+    city: string;
+  };
+  latest_risk_assessment: {
+    score: number;
+    rule_version: string;
+    reasons: string[];
+  } | null;
+  recommended_agents: Array<{
+    agent_id: string;
+    agent_name: string;
+    suitability_score: number;
+    current_load: number;
+    max_capacity: number;
+  }>;
+}
+
+interface AuditLog {
+  id: string;
+  created_at: string;
+  action: string;
+  entity_type: string;
+  prev_hash: string;
+  curr_hash: string;
+}
+
+interface ImportReport {
+  total_rows: number;
+  created: number;
+  updated: number;
+  duplicates_in_file: number;
+  rejected: unknown[];
+}
+
+export default function DashboardPage() {
+  const router = useRouter();
+  const { user, hydrate, logout } = useAuthStore();
+
+  const [summary, setSummary] = useState<DashboardSummary | null>(null);
+  const [cases, setCases] = useState<CaseSummary[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [selectedCase, setSelectedCase] = useState<CaseDetail | null>(null);
+  const [importReport, setImportReport] = useState<ImportReport | null>(null);
+  const [overrideAgent, setOverrideAgent] = useState("");
+  const [overrideReason, setOverrideReason] = useState("");
+  const [paymentSimMsg, setPaymentSimMsg] = useState("");
+  const [loading, setLoading] = useState(true);
+
+  const fetchAllData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [sumRes, casesRes, auditRes] = await Promise.all([
+        api.get("/dashboards/summary"),
+        api.get("/cases"),
+        api.get("/audit?limit=15"),
+      ]);
+      setSummary(sumRes.data);
+      setCases(casesRes.data);
+      setAuditLogs(auditRes.data);
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    hydrate();
+  }, [hydrate]);
+
+  useEffect(() => {
+    const token = localStorage.getItem("recoveriq_token");
+    if (!token) {
+      router.push("/login");
+      return;
+    }
+
+    const timeoutId = window.setTimeout(() => {
+      void fetchAllData();
+    }, 0);
+
+    return () => window.clearTimeout(timeoutId);
+  }, [router, fetchAllData]);
+
+  const inspectCase = async (caseId: string) => {
+    const res = await api.get(`/cases/${caseId}`);
+    setSelectedCase(res.data);
+    setOverrideAgent(res.data.recommended_agents?.[0]?.agent_id || "");
+    setOverrideReason("");
+    setPaymentSimMsg("");
+  };
+
+  const handleCsvUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const formData = new FormData();
+    formData.append("file", file);
+    const res = await api.post("/imports/csv?auto_allocate=true", formData);
+    setImportReport(res.data);
+    await fetchAllData();
+  };
+
+  const handleReassign = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedCase || !overrideAgent) return;
+    await api.post(`/cases/${selectedCase.case.id}/reassign`, {
+      agent_id: overrideAgent,
+      override_reason: overrideReason,
+    });
+    await inspectCase(selectedCase.case.id);
+    await fetchAllData();
+  };
+
+  const handleSimulateGatewayPayment = async (replayDuplicate = false) => {
+    if (!selectedCase) return;
+    const amt = Math.min(
+      selectedCase.loan.overdue_amount,
+      selectedCase.loan.emi_amount,
+    );
+    const intent = await api.post("/payments/intents", {
+      case_id: selectedCase.case.id,
+      amount: amt,
+      mode: "RAZORPAY_LINK",
+    });
+
+    // Simulate verified server-side webhook callback
+    const wh1 = await api.post("/webhooks/payment", {
+      gateway_ref: intent.data.gateway_ref,
+    });
+
+    let msg = `Settled INR ${amt}: ${wh1.data.status} (Case -> ${wh1.data.case_state})`;
+    if (replayDuplicate) {
+      const wh2 = await api.post("/webhooks/payment", {
+        gateway_ref: intent.data.gateway_ref,
+      });
+      msg += ` | Replay Test: ${wh2.data.status}`;
+    }
+    setPaymentSimMsg(msg);
+    await inspectCase(selectedCase.case.id);
+    await fetchAllData();
+  };
+
+  const bucketData = summary
+    ? Object.entries(summary.dpd_buckets).map(([bucket, count]) => ({
+        bucket,
+        count,
+      }))
+    : [];
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100">
+      {/* Top Header */}
+      <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur px-6 py-4 flex items-center justify-between">
+        <div>
+          <h1 className="text-xl font-bold text-emerald-400">
+            RecoverIQ Command Center
+          </h1>
+          <p className="text-xs text-slate-400">
+            Logged in as{" "}
+            <span className="text-slate-200 font-medium">
+              {user?.full_name}
+            </span>{" "}
+            ({user?.role} · {user?.branch_code})
+          </p>
+        </div>
+
+        <div className="flex items-center gap-3">
+          <button
+            onClick={() => router.push("/agent")}
+            className="px-3 py-1.5 text-xs bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg flex items-center gap-1.5"
+          >
+            <Smartphone className="w-3.5 h-3.5 text-emerald-400" /> Field Agent
+            PWA
+          </button>
+          <button
+            onClick={fetchAllData}
+            className="p-2 bg-slate-800 hover:bg-slate-700 rounded-lg border border-slate-700"
+            title="Refresh"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
+          </button>
+          <button
+            onClick={() => {
+              logout();
+              router.push("/login");
+            }}
+            className="px-3 py-1.5 text-xs bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 rounded-lg flex items-center gap-1.5"
+          >
+            <LogOut className="w-3.5 h-3.5" /> Logout
+          </button>
+        </div>
+      </header>
+
+      <main className="max-w-7xl mx-auto p-6 space-y-6">
+        {/* KPI Strip */}
+        {summary && (
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+            <KpiCard title="Active Cases" value={summary.kpis.total_cases} />
+            <KpiCard
+              title="Verified Resolved"
+              value={summary.kpis.resolved_cases}
+              accent="text-emerald-400"
+            />
+            <KpiCard
+              title="Active PTPs"
+              value={summary.kpis.active_ptps}
+              accent="text-amber-400"
+            />
+            <KpiCard
+              title="Verified Recovered"
+              value={`₹${summary.kpis.verified_recovered_inr.toLocaleString("en-IN")}`}
+              accent="text-emerald-400"
+            />
+            <KpiCard
+              title="Remaining Exposure"
+              value={`₹${summary.kpis.remaining_exposure_inr.toLocaleString("en-IN")}`}
+              accent="text-rose-400"
+            />
+          </div>
+        )}
+
+        {/* CSV Import + DPD Bucket Chart */}
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 flex flex-col justify-between">
+            <div>
+              <h2 className="text-sm font-semibold flex items-center gap-2 mb-1">
+                <FileSpreadsheet className="w-4 h-4 text-emerald-400" /> Overdue
+                Portfolio CSV Intake
+              </h2>
+              <p className="text-xs text-slate-400 mb-4">
+                Validates schema, deduplicates by tenant + loan ID, computes
+                explainable scores, and auto-allocates field work.
+              </p>
+              <label className="cursor-pointer flex items-center justify-center gap-2 w-full py-3 px-4 border border-dashed border-slate-700 hover:border-emerald-500 rounded-lg bg-slate-950/60 text-xs font-medium text-slate-300 transition">
+                <Upload className="w-4 h-4 text-emerald-400" />
+                Upload Overdue Accounts (.csv)
+                <input
+                  type="file"
+                  accept=".csv"
+                  onChange={handleCsvUpload}
+                  className="hidden"
+                />
+              </label>
+            </div>
+
+            {importReport && (
+              <div className="mt-4 p-3 rounded-lg bg-slate-950 border border-slate-800 text-xs space-y-1">
+                <p className="text-emerald-400 font-semibold">
+                  Import Complete ({importReport.total_rows} rows)
+                </p>
+                <p>
+                  Created: {importReport.created} · Updated:{" "}
+                  {importReport.updated} · Deduplicated:{" "}
+                  {importReport.duplicates_in_file}
+                </p>
+                {importReport.rejected?.length > 0 && (
+                  <p className="text-rose-400">
+                    Rejected rows: {importReport.rejected.length}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="lg:col-span-2 bg-slate-900 border border-slate-800 rounded-xl p-5">
+            <h2 className="text-sm font-semibold mb-3">
+              Portfolio DPD Ageing Distribution
+            </h2>
+            <div className="h-44">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={bucketData}>
+                  <XAxis dataKey="bucket" stroke="#94a3b8" fontSize={12} />
+                  <YAxis stroke="#94a3b8" fontSize={12} />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: "#0f172a",
+                      borderColor: "#1e293b",
+                      fontSize: "12px",
+                    }}
+                  />
+                  <Bar dataKey="count" radius={[6, 6, 0, 0]}>
+                    {bucketData.map((_, i) => (
+                      <Cell
+                        key={i}
+                        fill={
+                          ["#10b981", "#f59e0b", "#f97316", "#ef4444"][i % 4]
+                        }
+                      />
+                    ))}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+        </div>
+
+        {/* Main Workspace: Case Queue + Explainable Inspector */}
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          {/* Case Table */}
+          <div className="lg:col-span-2 bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between">
+              <h2 className="text-sm font-semibold">
+                Prioritized Shared Recovery Queue ({cases.length})
+              </h2>
+              <span className="text-[11px] text-slate-400">
+                PII masked by RBAC policy
+              </span>
+            </div>
+            <div className="overflow-x-auto max-h-130">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-950/70 text-slate-400 sticky top-0">
+                  <tr>
+                    <th className="px-4 py-3">Loan / Borrower</th>
+                    <th className="px-4 py-3">DPD / Overdue</th>
+                    <th className="px-4 py-3">Priority Score</th>
+                    <th className="px-4 py-3">Channel & State</th>
+                    <th className="px-4 py-3">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/80">
+                  {cases.map((c) => (
+                    <tr key={c.case_id} className="hover:bg-slate-800/40">
+                      <td className="px-4 py-3">
+                        <div className="font-medium text-slate-200">
+                          {c.loan.lender_loan_ref}
+                        </div>
+                        <div className="text-slate-400">
+                          {c.borrower.full_name} · {c.borrower.pin_code}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="font-semibold text-slate-200">
+                          {c.loan.dpd}d
+                        </div>
+                        <div className="text-slate-400">
+                          ₹{c.loan.overdue_amount.toLocaleString("en-IN")}
+                        </div>
+                        {c.loan.is_operational_default && (
+                          <span className="inline-block mt-0.5 px-1.5 py-0.2 bg-rose-500/15 text-rose-400 rounded text-[10px]">
+                            Op-Default
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3">
+                        <span
+                          className={`px-2 py-0.5 rounded-full font-semibold ${
+                            c.priority_band === "HIGH"
+                              ? "bg-rose-500/15 text-rose-400"
+                              : c.priority_band === "MEDIUM"
+                                ? "bg-amber-500/15 text-amber-400"
+                                : "bg-emerald-500/15 text-emerald-400"
+                          }`}
+                        >
+                          {c.priority_score} ({c.priority_band})
+                        </span>
+                        <div className="text-[10px] text-slate-400 mt-1">
+                          Conf: {c.data_confidence}%
+                        </div>
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="text-slate-200 font-medium">
+                          {c.state}
+                        </div>
+                        <div className="text-[11px] text-slate-400">
+                          {c.recommended_channel}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3">
+                        <button
+                          onClick={() => inspectCase(c.case_id)}
+                          className="px-2.5 py-1.5 bg-slate-800 hover:bg-emerald-600 text-slate-200 hover:text-white rounded-md flex items-center gap-1 transition"
+                        >
+                          <Eye className="w-3.5 h-3.5" /> Inspect
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Explainable Risk & Override Drawer */}
+          <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-5">
+            {!selectedCase ? (
+              <div className="h-full flex flex-col items-center justify-center text-center text-slate-500 py-16">
+                <ShieldAlert className="w-10 h-10 mb-2 opacity-40" />
+                <p className="text-sm font-medium">
+                  Select any case to inspect
+                </p>
+                <p className="text-xs mt-1">
+                  View factor-level score reasons, override agent allocation, or
+                  test verified payment webhooks.
+                </p>
+              </div>
+            ) : (
+              <>
+                <div>
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-sm font-bold text-emerald-400">
+                      {selectedCase.loan.lender_loan_ref}
+                    </h3>
+                    <span className="text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-300">
+                      v{selectedCase.case.version} · {selectedCase.case.state}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400 mt-1">
+                    {selectedCase.borrower.full_name} · PIN{" "}
+                    {selectedCase.borrower.pin_code} (
+                    {selectedCase.borrower.city})
+                  </p>
+                </div>
+
+                {/* Explainable Reasons */}
+                {selectedCase.latest_risk_assessment && (
+                  <div className="p-3.5 rounded-lg bg-slate-950 border border-slate-800 space-y-2">
+                    <div className="flex justify-between text-xs font-semibold">
+                      <span>Explainable Risk Score</span>
+                      <span className="text-emerald-400">
+                        {selectedCase.latest_risk_assessment.score}/100 (
+                        {selectedCase.latest_risk_assessment.rule_version})
+                      </span>
+                    </div>
+                    <ul className="space-y-1 text-xs text-slate-300 list-disc pl-4">
+                      {selectedCase.latest_risk_assessment.reasons.map(
+                        (r: string, i: number) => (
+                          <li key={i}>{r}</li>
+                        ),
+                      )}
+                    </ul>
+                  </div>
+                )}
+
+                {/* Manager Allocation Override */}
+                <form
+                  onSubmit={handleReassign}
+                  className="space-y-2.5 pt-2 border-t border-slate-800"
+                >
+                  <label className="text-xs font-semibold flex items-center gap-1.5 text-slate-200">
+                    <UserCog className="w-4 h-4 text-amber-400" /> Agent
+                    Allocation / Override
+                  </label>
+                  <select
+                    value={overrideAgent}
+                    onChange={(e) => setOverrideAgent(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-xs"
+                  >
+                    <option value="">-- Select Eligible PIN Agent --</option>
+                    {selectedCase.recommended_agents?.map(
+                      (ag: {
+                        agent_id: string;
+                        agent_name: string;
+                        suitability_score: number;
+                        current_load: number;
+                        max_capacity: number;
+                      }) => (
+                      <option key={ag.agent_id} value={ag.agent_id}>
+                        {ag.agent_name} (Fit: {ag.suitability_score} · Load:{" "}
+                        {ag.current_load}/{ag.max_capacity})
+                      </option>
+                      ),
+                    )}
+                  </select>
+                  <input
+                    type="text"
+                    required
+                    placeholder="Mandatory audit reason (e.g., Language match / VIP escalation)"
+                    value={overrideReason}
+                    onChange={(e) => setOverrideReason(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-xs"
+                  />
+                  <button
+                    type="submit"
+                    className="w-full py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-lg text-xs font-medium transition"
+                  >
+                    Assign / Override with Audit Log
+                  </button>
+                </form>
+
+                {/* Verified Payment & Duplicate Webhook Proof */}
+                <div className="space-y-2 pt-2 border-t border-slate-800">
+                  <p className="text-xs font-semibold flex items-center gap-1.5 text-slate-200">
+                    <CreditCard className="w-4 h-4 text-emerald-400" /> Payment
+                    Reconciliation Proof
+                  </p>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleSimulateGatewayPayment(false)}
+                      className="py-2 px-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-medium"
+                    >
+                      Verify EMI Payment
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSimulateGatewayPayment(true)}
+                      className="py-2 px-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded-lg text-xs font-medium"
+                    >
+                      Test Replay Webhook
+                    </button>
+                  </div>
+                  {paymentSimMsg && (
+                    <p className="p-2.5 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-[11px]">
+                      <CheckCircle2 className="w-3.5 h-3.5 inline mr-1" />
+                      {paymentSimMsg}
+                    </p>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* Hash-Chained Audit Flight Recorder */}
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+          <h2 className="text-sm font-semibold flex items-center gap-2 mb-3">
+            <Lock className="w-4 h-4 text-emerald-400" /> Tamper-Evident Audit
+            Flight Recorder (SHA-256 Hash-Chained)
+          </h2>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="text-slate-400 border-b border-slate-800">
+                <tr>
+                  <th className="pb-2">Timestamp</th>
+                  <th className="pb-2">Action</th>
+                  <th className="pb-2">Entity</th>
+                  <th className="pb-2">Prev Hash</th>
+                  <th className="pb-2">Current SHA-256</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/60 font-mono text-[11px]">
+                {auditLogs.map((ev) => (
+                  <tr key={ev.id}>
+                    <td className="py-2 text-slate-400">
+                      {new Date(ev.created_at).toLocaleTimeString()}
+                    </td>
+                    <td className="py-2 text-emerald-400 font-semibold">
+                      {ev.action}
+                    </td>
+                    <td className="py-2 text-slate-300">{ev.entity_type}</td>
+                    <td className="py-2 text-slate-500">{ev.prev_hash}</td>
+                    <td className="py-2 text-slate-300">{ev.curr_hash}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </main>
+    </div>
+  );
+}
+
+function KpiCard({
+  title,
+  value,
+  accent = "text-slate-100",
+}: {
+  title: string;
+  value: string | number;
+  accent?: string;
+}) {
+  return (
+    <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+      <p className="text-xs text-slate-400">{title}</p>
+      <p className={`text-xl font-bold mt-1 ${accent}`}>{value}</p>
+    </div>
+  );
+}
