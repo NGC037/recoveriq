@@ -1,0 +1,30 @@
+# Environment & Secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python / FastAPI Backend
+backend/venv/
+backend/.venv/
+backend/__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+
+# Frontend / Next.js
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/build/
+next-env.d.ts
+
+# Local Storage / Uploads / Logs
+backend/uploads/
+backend/receipts/
+*.log
+.DS_Store
+Thumbs.db
