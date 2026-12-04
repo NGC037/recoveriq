@@ -10,6 +10,7 @@ from app.core.permissions import authorize_case_access
 from app.models.tenant import User
 from app.models.settlement import SettlementOffer
 from app.services.audit_logger import log_audit_event
+from sqlalchemy import desc
 
 router = APIRouter(tags=["Settlements & Waivers"])
 
@@ -112,3 +113,31 @@ async def decide_settlement_offer(
     )
     await db.commit()
     return {"settlement_id": offer.id, "status": offer.status, "approved_by": current_user.id}
+
+@router.get("/settlements")
+async def list_settlements(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    rows = (
+        await db.execute(
+            select(SettlementOffer)
+            .where(SettlementOffer.tenant_id == current_user.tenant_id)
+            .order_by(desc(SettlementOffer.created_at))
+        )
+    ).scalars().all()
+    return [
+        {
+            "id": s.id,
+            "case_id": s.case_id,
+            "original_overdue_amount": str(s.original_overdue_amount),
+            "proposed_settlement_amount": str(s.proposed_settlement_amount),
+            "waiver_amount": str(s.waiver_amount),
+            "waiver_percentage": str(s.waiver_percentage),
+            "valid_until": s.valid_until.isoformat(),
+            "status": s.status,
+            "request_reason": s.request_reason,
+            "created_at": s.created_at.isoformat(),
+        }
+        for s in rows
+    ]

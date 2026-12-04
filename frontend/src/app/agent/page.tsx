@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import api from "@/lib/api";
 import { useAuthStore } from "@/store/authStore";
@@ -21,27 +21,33 @@ import {
   Phone,
   LayoutDashboard,
   LogOut,
+  Scale,
 } from "lucide-react";
+
+interface VoiceResult {
+  transcript: string | null;
+  transcript_status?: string;
+  intelligence?: { sentiment_label?: string; reason_category?: string };
+}
+
+interface SpotIntent {
+  payment_id: string;
+  sandbox_borrower_otp?: string;
+}
+
+function getErrorDetail(error: unknown, fallback: string): string {
+  if (typeof error === "object" && error !== null && "response" in error) {
+    const response = (error as { response?: { data?: { detail?: unknown } } })
+      .response;
+    if (typeof response?.data?.detail === "string") return response.data.detail;
+  }
+  return fallback;
+}
 
 function generateUuid(): string {
   return typeof crypto !== "undefined" && crypto.randomUUID
     ? crypto.randomUUID()
     : `evt_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-}
-
-interface VoiceResult {
-  transcript: string | null;
-  transcript_status?: string;
-  intelligence?: {
-    sentiment_label?: string;
-    reason_category?: string;
-  };
-}
-
-interface SpotIntent {
-  payment_id: string;
-  gateway_ref: string;
-  sandbox_borrower_otp?: string;
 }
 
 export default function AgentPwaPage() {
@@ -58,12 +64,10 @@ export default function AgentPwaPage() {
   const [syncMessage, setSyncMessage] = useState<string>("");
   const [loading, setLoading] = useState<boolean>(true);
 
-  // Visit & GPS state
   const [gps, setGps] = useState<GpsReading | null>(null);
   const [visitOutcome, setVisitOutcome] = useState("MET_BORROWER");
   const [actionBanner, setActionBanner] = useState("");
 
-  // Note & Voice state
   const [noteLang, setNoteLang] = useState("hi");
   const [noteText, setNoteText] = useState("");
   const [isRecording, setIsRecording] = useState(false);
@@ -71,19 +75,23 @@ export default function AgentPwaPage() {
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
 
-  // PTP state
   const [ptpAmount, setPtpAmount] = useState("");
   const [ptpDate, setPtpDate] = useState("");
 
-  // Spot-Cash OTP state
   const [spotCashAmount, setSpotCashAmount] = useState("");
   const [spotIntent, setSpotIntent] = useState<SpotIntent | null>(null);
   const [spotOtpInput, setSpotOtpInput] = useState("");
+
+  const [settleAmount, setSettleAmount] = useState("");
+  const [settleReason, setSettleReason] = useState("");
 
   const effectiveOnline = isOnline && !simulateOffline;
 
   useEffect(() => {
     hydrate();
+    if (typeof window !== "undefined" && "serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
     const goOnline = () => setIsOnline(true);
     const goOffline = () => setIsOnline(false);
     window.addEventListener("online", goOnline);
@@ -94,29 +102,26 @@ export default function AgentPwaPage() {
     };
   }, [hydrate]);
 
-  async function refreshPendingCount() {
+  const refreshPendingCount = useCallback(async () => {
     const count = await offlineDb.eventQueue
       .where("sync_status")
       .equals("PENDING")
       .count();
     setPendingCount(count);
-  }
+  }, []);
 
-  async function loadWorklist() {
+  const loadWorklist = useCallback(async () => {
     setLoading(true);
     try {
       const res = await api.get("/cases");
       setCases(res.data);
-      if (res.data.length > 0) {
-        setSelectedCase((current) =>
-          current &&
+      setSelectedCase((current) => {
+        if (!res.data.length) return null;
+        return current &&
           res.data.some((item: CachedCase) => item.case_id === current.case_id)
-            ? current
-            : res.data[0],
-        );
-      } else {
-        setSelectedCase(null);
-      }
+          ? current
+          : res.data[0];
+      });
       await offlineDb.assignedCases.clear();
       await offlineDb.assignedCases.bulkPut(res.data);
     } catch {
@@ -125,19 +130,17 @@ export default function AgentPwaPage() {
         .reverse()
         .toArray();
       setCases(cached);
-      if (cached.length > 0) {
-        setSelectedCase((current) =>
-          current && cached.some((item) => item.case_id === current.case_id)
-            ? current
-            : cached[0],
-        );
-      } else {
-        setSelectedCase(null);
-      }
+      setSelectedCase((current) => {
+        if (!cached.length) return null;
+        return current &&
+          cached.some((item) => item.case_id === current.case_id)
+          ? current
+          : cached[0];
+      });
     } finally {
       setLoading(false);
     }
-  }
+  }, []);
 
   useEffect(() => {
     const token = localStorage.getItem("recoveriq_token");
@@ -145,14 +148,12 @@ export default function AgentPwaPage() {
       router.push("/login");
       return;
     }
-
     const timeoutId = window.setTimeout(() => {
       void loadWorklist();
       void refreshPendingCount();
     }, 0);
-
     return () => window.clearTimeout(timeoutId);
-  }, [router]);
+  }, [router, loadWorklist, refreshPendingCount]);
 
   const handleSyncQueue = async () => {
     const pending = await offlineDb.eventQueue
@@ -187,7 +188,9 @@ export default function AgentPwaPage() {
       }
       await refreshPendingCount();
       await loadWorklist();
-      setSyncMessage(`Synced ${res.data.synced_count} event(s) idempotently.`);
+      setSyncMessage(
+        `Synced ${res.data.synced_count} event(s) idempotently to PostgreSQL.`,
+      );
     } catch {
       setSyncMessage(
         "Sync failed—network unreachable. Events remain safely queued.",
@@ -223,7 +226,7 @@ export default function AgentPwaPage() {
       });
       await refreshPendingCount();
       setActionBanner(
-        `Offline Visit Saved (${reading.gps_status}). Queued for idempotent sync.`,
+        `Offline Visit Saved (${reading.gps_status}). Queued in IndexedDB for sync.`,
       );
       return;
     }
@@ -338,30 +341,61 @@ export default function AgentPwaPage() {
 
   const handleInitiateSpotCash = async () => {
     if (!selectedCase || !spotCashAmount) return;
-    const res = await api.post("/payments/intents", {
-      case_id: selectedCase.case_id,
-      amount: Number(spotCashAmount),
-      mode: "SPOT_CASH_OTP",
-    });
-    setSpotIntent(res.data);
-    setActionBanner(
-      `Borrower OTP generated (Sandbox OTP: ${res.data.sandbox_borrower_otp}). Ask borrower to confirm.`,
-    );
+    try {
+      const res = await api.post("/payments/intents", {
+        case_id: selectedCase.case_id,
+        amount: Number(spotCashAmount),
+        mode: "SPOT_CASH_OTP",
+      });
+      setSpotIntent(res.data);
+      setActionBanner(
+        `6-Digit Borrower OTP generated (Sandbox OTP: ${res.data.sandbox_borrower_otp}).`,
+      );
+    } catch (err: unknown) {
+      setActionBanner(getErrorDetail(err, "Unable to initiate spot cash."));
+    }
   };
 
   const handleConfirmSpotCashOtp = async () => {
     if (!spotIntent || !spotOtpInput) return;
-    const res = await api.post("/payments/spot-cash/confirm", {
-      payment_id: spotIntent.payment_id,
-      otp: spotOtpInput,
-    });
-    setActionBanner(
-      `Spot-Cash Verified! State: ${res.data.case_state} · Remaining: ₹${res.data.remaining_overdue}`,
-    );
-    setSpotIntent(null);
-    setSpotOtpInput("");
-    setSpotCashAmount("");
-    await loadWorklist();
+    try {
+      const res = await api.post("/payments/spot-cash/confirm", {
+        payment_id: spotIntent.payment_id,
+        otp: spotOtpInput,
+      });
+      setActionBanner(
+        `Spot-Cash Verified! State: ${res.data.case_state} · Remaining: ₹${res.data.remaining_overdue}`,
+      );
+      setSpotIntent(null);
+      setSpotOtpInput("");
+      setSpotCashAmount("");
+      await loadWorklist();
+    } catch (err: unknown) {
+      setActionBanner(getErrorDetail(err, "OTP verification failed."));
+    }
+  };
+
+  const handleRequestSettlement = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedCase || !settleAmount || !settleReason) return;
+    try {
+      const validUntil = new Date(Date.now() + 7 * 86400000)
+        .toISOString()
+        .split("T")[0];
+      const res = await api.post("/settlements", {
+        case_id: selectedCase.case_id,
+        proposed_settlement_amount: Number(settleAmount),
+        valid_until: validUntil,
+        request_reason: settleReason,
+      });
+      setActionBanner(
+        `Settlement offer submitted (${res.data.waiver_percentage}% waiver) for Manager approval.`,
+      );
+      setSettleAmount("");
+      setSettleReason("");
+    } catch (err: unknown) {
+      setActionBanner(getErrorDetail(err, "Settlement request failed."));
+    }
   };
 
   return (
@@ -381,7 +415,7 @@ export default function AgentPwaPage() {
           <div className="flex items-center gap-2.5">
             <button
               onClick={() => setSimulateOffline(!simulateOffline)}
-              className={`px-3 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1.5 border ${
+              className={`px-3 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1.5 border transition ${
                 effectiveOnline
                   ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/30"
                   : "bg-amber-500/15 text-amber-400 border-amber-500/30"
@@ -428,55 +462,65 @@ export default function AgentPwaPage() {
         </div>
       </header>
 
-      {/* Offline Queue Bar */}
       {(pendingCount > 0 || syncMessage) && (
-        <div className="bg-amber-500/10 border-b border-amber-500/30 px-4 py-2.5 flex items-center justify-between text-xs">
-          <span className="text-amber-300">
-            {pendingCount > 0
-              ? `${pendingCount} offline event(s) pending sync`
-              : syncMessage}
-          </span>
-          {pendingCount > 0 && effectiveOnline && (
-            <button
-              onClick={handleSyncQueue}
-              className="px-2.5 py-1 bg-amber-600 hover:bg-amber-500 text-white rounded font-medium flex items-center gap-1"
-            >
-              <RefreshCw className="w-3 h-3" /> Sync Now
-            </button>
-          )}
+        <div className="bg-amber-500/10 border-b border-amber-500/30 px-4 sm:px-6 py-2.5 text-xs">
+          <div className="max-w-7xl mx-auto flex items-center justify-between">
+            <span className="text-amber-300 font-medium">
+              {pendingCount > 0
+                ? `${pendingCount} offline event(s) queued in IndexedDB pending sync`
+                : syncMessage}
+            </span>
+            {pendingCount > 0 && effectiveOnline && (
+              <button
+                onClick={handleSyncQueue}
+                className="px-3 py-1 bg-amber-600 hover:bg-amber-500 text-white rounded-md font-semibold flex items-center gap-1.5"
+              >
+                <RefreshCw className="w-3.5 h-3.5" /> Sync Now
+              </button>
+            )}
+          </div>
         </div>
       )}
 
       {actionBanner && (
-        <div className="bg-emerald-500/15 border-b border-emerald-500/30 px-4 py-2.5 text-xs text-emerald-300 flex items-center gap-1.5">
-          <CheckCircle2 className="w-4 h-4 shrink-0" />
-          <span>{actionBanner}</span>
+        <div className="bg-emerald-500/15 border-b border-emerald-500/30 px-4 sm:px-6 py-2.5 text-xs text-emerald-300">
+          <div className="max-w-7xl mx-auto flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{actionBanner}</span>
+          </div>
         </div>
       )}
 
-      {/* Full-width responsive workspace */}
       <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           <div className="lg:col-span-5 space-y-3">
-            <>
-              <div className="flex items-center justify-between">
-                <h2 className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                  Prioritized Field Worklist ({cases.length})
-                </h2>
-                <span className="text-[11px] text-slate-500">
-                  Cached in IndexedDB
-                </span>
-              </div>
+            <div className="flex items-center justify-between">
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                Prioritized Field Worklist ({cases.length})
+              </h2>
+              <span className="text-[11px] text-slate-500">
+                IndexedDB Offline Ready
+              </span>
+            </div>
 
-              {cases.length === 0 ? (
-                <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 text-center text-xs text-slate-400">
-                  No field cases assigned to this agent yet. Log in as{" "}
-                  <span className="text-slate-200">agent1@recoveriq.in</span> or
-                  assign cases from the Manager Dashboard.
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  {cases.map((c) => (
+            {cases.length === 0 ? (
+              <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 text-center text-xs text-slate-400 space-y-2">
+                <p className="font-medium text-slate-200">
+                  No field cases assigned to this user yet.
+                </p>
+                <p>
+                  Log in as{" "}
+                  <span className="text-emerald-400 font-mono">
+                    agent1@recoveriq.in
+                  </span>{" "}
+                  or assign cases from the Command Center.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3 max-h-[calc(100vh-190px)] overflow-y-auto pr-1">
+                {cases.map((c) => {
+                  const isSelected = selectedCase?.case_id === c.case_id;
+                  return (
                     <div
                       key={c.case_id}
                       onClick={() => {
@@ -485,7 +529,11 @@ export default function AgentPwaPage() {
                         setVoiceResult(null);
                         setGps(null);
                       }}
-                      className="bg-slate-900 border border-slate-800 hover:border-emerald-500/50 rounded-xl p-4 cursor-pointer transition space-y-2"
+                      className={`border rounded-xl p-4 cursor-pointer transition space-y-2 ${
+                        isSelected
+                          ? "bg-slate-900 border-emerald-500 shadow-lg shadow-emerald-950/30"
+                          : "bg-slate-900/70 border-slate-800 hover:border-slate-700"
+                      }`}
                     >
                       <div className="flex items-center justify-between">
                         <span className="text-sm font-bold text-slate-100">
@@ -506,10 +554,13 @@ export default function AgentPwaPage() {
                           {c.loan.lender_loan_ref} · {c.loan.dpd} DPD
                         </span>
                         <span className="font-semibold text-slate-200">
-                          ₹{c.loan.overdue_amount.toLocaleString("en-IN")}
+                          ₹
+                          {Number(c.loan.overdue_amount).toLocaleString(
+                            "en-IN",
+                          )}
                         </span>
                       </div>
-                      <div className="flex items-center justify-between text-[11px] pt-1 border-t border-slate-800/80 text-slate-400">
+                      <div className="flex items-center justify-between text-[11px] pt-1.5 border-t border-slate-800/80 text-slate-400">
                         <span>
                           PIN {c.borrower.pin_code} · Lang:{" "}
                           {c.borrower.preferred_language.toUpperCase()}
@@ -519,59 +570,66 @@ export default function AgentPwaPage() {
                         </span>
                       </div>
                     </div>
-                  ))}
-                </div>
-              )}
-            </>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           <div className="lg:col-span-7 space-y-4">
-            {selectedCase ? (
+            {!selectedCase ? (
+              <div className="bg-slate-900 border border-slate-800 rounded-xl p-12 text-center text-slate-500 text-sm">
+                Select a borrower case from the worklist to execute field
+                actions.
+              </div>
+            ) : (
               <>
-                {/* Borrower Header Card */}
-                <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-2">
+                <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-3">
                   <div className="flex justify-between items-start">
                     <div>
-                      <h2 className="text-base font-bold">
+                      <h2 className="text-lg font-bold">
                         {selectedCase.borrower.full_name}
                       </h2>
                       <p className="text-xs text-slate-400">
-                        {selectedCase.loan.lender_loan_ref} · PIN{" "}
+                        {selectedCase.loan.lender_loan_ref} ·{" "}
+                        {selectedCase.loan.product_type} · PIN{" "}
                         {selectedCase.borrower.pin_code}
                       </p>
                     </div>
                     <a
                       href={`tel:${selectedCase.borrower.phone}`}
-                      className="p-2 bg-emerald-500/15 text-emerald-400 rounded-lg border border-emerald-500/30"
+                      className="px-3 py-2 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-400 rounded-lg border border-emerald-500/30 flex items-center gap-1.5 text-xs font-medium"
                     >
-                      <Phone className="w-4 h-4" />
+                      <Phone className="w-3.5 h-3.5" />{" "}
+                      {selectedCase.borrower.phone}
                     </a>
                   </div>
-                  <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-800 text-xs">
+
+                  <div className="grid grid-cols-3 gap-4 pt-3 border-t border-slate-800 text-xs">
                     <div>
-                      <span className="text-slate-500 block text-[10px]">
-                        Overdue
+                      <span className="text-slate-500 block text-[11px]">
+                        Overdue Balance
                       </span>
-                      <span className="font-bold text-rose-400">
+                      <span className="text-base font-bold text-rose-400">
                         ₹
-                        {selectedCase.loan.overdue_amount.toLocaleString(
-                          "en-IN",
-                        )}
+                        {Number(
+                          selectedCase.loan.overdue_amount,
+                        ).toLocaleString("en-IN")}
                       </span>
                     </div>
                     <div>
-                      <span className="text-slate-500 block text-[10px]">
-                        DPD
+                      <span className="text-slate-500 block text-[11px]">
+                        Days Past Due
                       </span>
-                      <span className="font-bold">
+                      <span className="text-base font-bold">
                         {selectedCase.loan.dpd} days
                       </span>
                     </div>
                     <div>
-                      <span className="text-slate-500 block text-[10px]">
-                        Status
+                      <span className="text-slate-500 block text-[11px]">
+                        Case Status
                       </span>
-                      <span className="font-bold text-emerald-400">
+                      <span className="text-base font-bold text-emerald-400">
                         {selectedCase.state}
                       </span>
                     </div>
@@ -637,7 +695,7 @@ export default function AgentPwaPage() {
                   <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
                     <div className="flex items-center justify-between">
                       <h3 className="text-xs font-bold uppercase text-slate-300">
-                        Borrower Statement (Voice / Text)
+                        Borrower Statement
                       </h3>
                       <select
                         value={noteLang}
@@ -651,12 +709,12 @@ export default function AgentPwaPage() {
                     </div>
 
                     {effectiveOnline && (
-                      <div className="flex gap-2">
+                      <div>
                         {!isRecording ? (
                           <button
                             type="button"
                             onClick={startVoiceRecording}
-                            className="flex-1 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg text-xs flex items-center justify-center gap-1.5"
+                            className="w-full py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg text-xs flex items-center justify-center gap-1.5"
                           >
                             <Mic className="w-3.5 h-3.5 text-rose-400" /> Record
                             Voice Note
@@ -665,7 +723,7 @@ export default function AgentPwaPage() {
                           <button
                             type="button"
                             onClick={stopVoiceRecording}
-                            className="flex-1 py-2 bg-rose-600 text-white rounded-lg text-xs flex items-center justify-center gap-1.5 animate-pulse"
+                            className="w-full py-2 bg-rose-600 text-white rounded-lg text-xs flex items-center justify-center gap-1.5 animate-pulse"
                           >
                             <Square className="w-3.5 h-3.5" /> Stop & Transcribe
                           </button>
@@ -676,7 +734,7 @@ export default function AgentPwaPage() {
                     <form onSubmit={handleSaveNote} className="space-y-2">
                       <textarea
                         rows={2}
-                        placeholder="Type borrower's exact words (e.g., Salary Friday ko aayegi, tab EMI bhar dunga)..."
+                        placeholder="Type borrower's exact words..."
                         value={noteText}
                         onChange={(e) => setNoteText(e.target.value)}
                         className="w-full p-2.5 bg-slate-950 border border-slate-800 rounded-lg text-xs"
@@ -695,8 +753,8 @@ export default function AgentPwaPage() {
                           “{voiceResult.transcript}”
                         </p>
                         <p className="text-emerald-400">
-                          Signal: {voiceResult.intelligence?.sentiment_label} ·
-                          Reason: {voiceResult.intelligence?.reason_category}
+                          Signal: {voiceResult.intelligence?.sentiment_label} ·{" "}
+                          {voiceResult.intelligence?.reason_category}
                         </p>
                       </div>
                     )}
@@ -738,12 +796,12 @@ export default function AgentPwaPage() {
                     </form>
                   )}
 
-                  {/* 4. On-Spot Cash Collection with Borrower OTP */}
+                  {/* 4. On-Spot Cash Collection with 6-Digit Borrower OTP */}
                   {effectiveOnline && (
                     <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-2.5">
                       <h3 className="text-xs font-bold uppercase text-slate-300 flex items-center gap-1.5">
                         <Banknote className="w-3.5 h-3.5 text-emerald-400" />{" "}
-                        Spot-Cash Handover (Borrower OTP)
+                        Spot-Cash Handover (6-Digit OTP)
                       </h3>
                       {!spotIntent ? (
                         <div className="flex gap-2">
@@ -766,8 +824,8 @@ export default function AgentPwaPage() {
                         <div className="flex gap-2">
                           <input
                             type="text"
-                            maxLength={4}
-                            placeholder="4-Digit Borrower OTP"
+                            maxLength={6}
+                            placeholder="6-Digit OTP"
                             value={spotOtpInput}
                             onChange={(e) => setSpotOtpInput(e.target.value)}
                             className="flex-1 px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-xs font-mono"
@@ -783,13 +841,45 @@ export default function AgentPwaPage() {
                       )}
                     </div>
                   )}
+
+                  {/* 5. Request Settlement / Waiver Offer */}
+                  {effectiveOnline && (
+                    <form
+                      onSubmit={handleRequestSettlement}
+                      className="md:col-span-2 bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-2.5"
+                    >
+                      <h3 className="text-xs font-bold uppercase text-slate-300 flex items-center gap-1.5">
+                        <Scale className="w-3.5 h-3.5 text-amber-400" /> Request
+                        One-Time Settlement / Waiver Approval
+                      </h3>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <input
+                          type="number"
+                          required
+                          placeholder="Proposed Settlement (₹)"
+                          value={settleAmount}
+                          onChange={(e) => setSettleAmount(e.target.value)}
+                          className="px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-xs"
+                        />
+                        <input
+                          type="text"
+                          required
+                          placeholder="Hardship / justification reason..."
+                          value={settleReason}
+                          onChange={(e) => setSettleReason(e.target.value)}
+                          className="sm:col-span-2 px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-xs"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        className="w-full py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded-lg text-xs font-semibold"
+                      >
+                        Submit Settlement Offer to Manager Queue
+                      </button>
+                    </form>
+                  )}
                 </div>
               </>
-            ) : (
-              <div className="bg-slate-900 border border-slate-800 rounded-xl p-12 text-center text-slate-500 text-sm">
-                Select a borrower case from the worklist to log a visit, record
-                notes, or capture a payment.
-              </div>
             )}
           </div>
         </div>

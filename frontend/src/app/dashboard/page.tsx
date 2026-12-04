@@ -13,9 +13,11 @@ import {
   FileSpreadsheet,
   Eye,
   UserCog,
-  CreditCard,
   Lock,
   Smartphone,
+  Scale,
+  AlertOctagon,
+  Search,
 } from "lucide-react";
 import {
   BarChart,
@@ -43,14 +45,12 @@ interface CaseSummary {
   state: string;
   priority_score: number;
   priority_band: "LOW" | "MEDIUM" | "HIGH";
-  data_confidence: number;
   recommended_channel: string;
+  data_confidence: number;
   loan: {
     lender_loan_ref: string;
-    emi_amount: number;
-    overdue_amount: number;
+    overdue_amount: number | string;
     dpd: number;
-    is_operational_default: boolean;
   };
   borrower: {
     full_name: string;
@@ -58,34 +58,22 @@ interface CaseSummary {
   };
 }
 
-interface CaseDetail {
-  case: {
-    id: string;
-    state: string;
-    version: number;
-  };
-  loan: {
-    lender_loan_ref: string;
-    emi_amount: number;
-    overdue_amount: number;
-  };
-  borrower: {
-    full_name: string;
-    pin_code: string;
-    city: string;
-  };
-  latest_risk_assessment: {
-    score: number;
-    rule_version: string;
-    reasons: string[];
-  } | null;
-  recommended_agents: Array<{
-    agent_id: string;
-    agent_name: string;
-    suitability_score: number;
-    current_load: number;
-    max_capacity: number;
-  }>;
+interface Settlement {
+  id: string;
+  proposed_settlement_amount: number | string;
+  waiver_percentage: number | string;
+  request_reason: string;
+  status: "PENDING_APPROVAL" | "APPROVED" | "REJECTED" | "EXPIRED" | "PAID";
+}
+
+interface Grievance {
+  id: string;
+  ticket_ref: string;
+  category: string;
+  status: string;
+  description: string;
+  escalation_level: number;
+  sla_due_date: string;
 }
 
 interface AuditLog {
@@ -97,6 +85,33 @@ interface AuditLog {
   curr_hash: string;
 }
 
+interface ChainStatus {
+  valid: boolean;
+  checked_events?: number;
+  events_checked?: number;
+  reason?: string;
+}
+
+interface AgentCandidate {
+  agent_id: string;
+  agent_name: string;
+  suitability_score: number;
+  current_load: number;
+  max_capacity: number;
+}
+
+interface CaseDetail {
+  case: { id: string; version: number; state: string };
+  loan: { lender_loan_ref: string };
+  borrower: { full_name: string; pin_code: string; city: string };
+  latest_risk_assessment: {
+    score: number;
+    rule_version: string;
+    reasons: string[];
+  } | null;
+  recommended_agents: AgentCandidate[];
+}
+
 interface ImportReport {
   total_rows: number;
   created: number;
@@ -105,30 +120,52 @@ interface ImportReport {
   rejected: unknown[];
 }
 
+function getErrorDetail(error: unknown, fallback: string): string {
+  if (typeof error === "object" && error !== null && "response" in error) {
+    const response = (error as { response?: { data?: { detail?: unknown } } })
+      .response;
+    if (typeof response?.data?.detail === "string") return response.data.detail;
+  }
+  return fallback;
+}
+
 export default function DashboardPage() {
   const router = useRouter();
   const { user, hydrate, logout } = useAuthStore();
 
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [cases, setCases] = useState<CaseSummary[]>([]);
+  const [settlements, setSettlements] = useState<Settlement[]>([]);
+  const [grievances, setGrievances] = useState<Grievance[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [chainStatus, setChainStatus] = useState<ChainStatus | null>(null);
+
+  const [searchQuery, setSearchQuery] = useState("");
   const [selectedCase, setSelectedCase] = useState<CaseDetail | null>(null);
   const [importReport, setImportReport] = useState<ImportReport | null>(null);
   const [overrideAgent, setOverrideAgent] = useState("");
   const [overrideReason, setOverrideReason] = useState("");
-  const [paymentSimMsg, setPaymentSimMsg] = useState("");
+  const [actionAlert, setActionAlert] = useState("");
   const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    hydrate();
+  }, [hydrate]);
 
   const fetchAllData = useCallback(async () => {
     setLoading(true);
     try {
-      const [sumRes, casesRes, auditRes] = await Promise.all([
+      const [sumRes, casesRes, setRes, grvRes, auditRes] = await Promise.all([
         api.get("/dashboards/summary"),
         api.get("/cases"),
+        api.get("/settlements"),
+        api.get("/grievances"),
         api.get("/audit?limit=15"),
       ]);
       setSummary(sumRes.data);
       setCases(casesRes.data);
+      setSettlements(setRes.data);
+      setGrievances(grvRes.data);
       setAuditLogs(auditRes.data);
     } catch (err) {
       console.error(err);
@@ -138,20 +175,14 @@ export default function DashboardPage() {
   }, []);
 
   useEffect(() => {
-    hydrate();
-  }, [hydrate]);
-
-  useEffect(() => {
     const token = localStorage.getItem("recoveriq_token");
     if (!token) {
       router.push("/login");
       return;
     }
-
     const timeoutId = window.setTimeout(() => {
       void fetchAllData();
     }, 0);
-
     return () => window.clearTimeout(timeoutId);
   }, [router, fetchAllData]);
 
@@ -160,7 +191,6 @@ export default function DashboardPage() {
     setSelectedCase(res.data);
     setOverrideAgent(res.data.recommended_agents?.[0]?.agent_id || "");
     setOverrideReason("");
-    setPaymentSimMsg("");
   };
 
   const handleCsvUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -176,42 +206,71 @@ export default function DashboardPage() {
   const handleReassign = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedCase || !overrideAgent) return;
-    await api.post(`/cases/${selectedCase.case.id}/reassign`, {
-      agent_id: overrideAgent,
-      override_reason: overrideReason,
-    });
-    await inspectCase(selectedCase.case.id);
-    await fetchAllData();
-  };
-
-  const handleSimulateGatewayPayment = async (replayDuplicate = false) => {
-    if (!selectedCase) return;
-    const amt = Math.min(
-      selectedCase.loan.overdue_amount,
-      selectedCase.loan.emi_amount,
-    );
-    const intent = await api.post("/payments/intents", {
-      case_id: selectedCase.case.id,
-      amount: amt,
-      mode: "RAZORPAY_LINK",
-    });
-
-    // Simulate verified server-side webhook callback
-    const wh1 = await api.post("/webhooks/payment", {
-      gateway_ref: intent.data.gateway_ref,
-    });
-
-    let msg = `Settled INR ${amt}: ${wh1.data.status} (Case -> ${wh1.data.case_state})`;
-    if (replayDuplicate) {
-      const wh2 = await api.post("/webhooks/payment", {
-        gateway_ref: intent.data.gateway_ref,
+    try {
+      await api.post(`/cases/${selectedCase.case.id}/reassign`, {
+        agent_id: overrideAgent,
+        override_reason: overrideReason,
       });
-      msg += ` | Replay Test: ${wh2.data.status}`;
+      setActionAlert("Agent assignment updated and logged in audit trail.");
+      await inspectCase(selectedCase.case.id);
+      await fetchAllData();
+    } catch (err: unknown) {
+      setActionAlert(getErrorDetail(err, "Reassignment failed."));
     }
-    setPaymentSimMsg(msg);
-    await inspectCase(selectedCase.case.id);
-    await fetchAllData();
   };
+
+  const handleSettlementDecision = async (
+    settlementId: string,
+    decision: "APPROVED" | "REJECTED",
+  ) => {
+    try {
+      await api.post(`/settlements/${settlementId}/decide`, {
+        decision,
+        rejection_reason:
+          decision === "REJECTED"
+            ? "Does not meet recovery threshold"
+            : undefined,
+      });
+      setActionAlert(`Settlement ${decision.toLowerCase()} successfully.`);
+      await fetchAllData();
+    } catch (err: unknown) {
+      setActionAlert(
+        getErrorDetail(err, "Settlement action denied by policy."),
+      );
+    }
+  };
+
+  const handleResolveGrievance = async (ticketId: string) => {
+    try {
+      await api.post(`/grievances/${ticketId}/resolve`, {
+        action: "RESOLVE",
+        resolution_notes:
+          "Reviewed ledger and borrower communication logs; resolved by nodal desk.",
+      });
+      setActionAlert("Grievance ticket resolved and audited.");
+      await fetchAllData();
+    } catch (err: unknown) {
+      setActionAlert(getErrorDetail(err, "Unable to resolve grievance."));
+    }
+  };
+
+  const handleVerifyAuditChain = async () => {
+    try {
+      const res = await api.get("/audit/verify");
+      setChainStatus(res.data);
+    } catch (err: unknown) {
+      setActionAlert(getErrorDetail(err, "Audit verification failed."));
+    }
+  };
+
+  const filteredCases = cases.filter(
+    (c) =>
+      c.loan.lender_loan_ref
+        .toLowerCase()
+        .includes(searchQuery.toLowerCase()) ||
+      c.borrower.full_name.toLowerCase().includes(searchQuery.toLowerCase()) ||
+      c.borrower.pin_code.includes(searchQuery),
+  );
 
   const bucketData = summary
     ? Object.entries(summary.dpd_buckets).map(([bucket, count]) => ({
@@ -222,8 +281,7 @@ export default function DashboardPage() {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
-      {/* Top Header */}
-      <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur px-6 py-4 flex items-center justify-between">
+      <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur px-6 py-4 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold text-emerald-400">
             RecoverIQ Command Center
@@ -264,8 +322,16 @@ export default function DashboardPage() {
         </div>
       </header>
 
+      {actionAlert && (
+        <div className="bg-emerald-500/15 border-b border-emerald-500/30 px-6 py-2.5 text-xs text-emerald-300 flex items-center justify-between max-w-7xl mx-auto">
+          <span>{actionAlert}</span>
+          <button onClick={() => setActionAlert("")} className="underline ml-4">
+            Dismiss
+          </button>
+        </div>
+      )}
+
       <main className="max-w-7xl mx-auto p-6 space-y-6">
-        {/* KPI Strip */}
         {summary && (
           <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
             <KpiCard title="Active Cases" value={summary.kpis.total_cases} />
@@ -292,7 +358,7 @@ export default function DashboardPage() {
           </div>
         )}
 
-        {/* CSV Import + DPD Bucket Chart */}
+        {/* CSV Import + DPD Ageing Chart */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 flex flex-col justify-between">
             <div>
@@ -367,19 +433,25 @@ export default function DashboardPage() {
           </div>
         </div>
 
-        {/* Main Workspace: Case Queue + Explainable Inspector */}
+        {/* Case Queue + Explainability & Override Inspector */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          {/* Case Table */}
           <div className="lg:col-span-2 bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between">
+            <div className="px-5 py-3.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-semibold">
-                Prioritized Shared Recovery Queue ({cases.length})
+                Prioritized Shared Recovery Queue ({filteredCases.length})
               </h2>
-              <span className="text-[11px] text-slate-400">
-                PII masked by RBAC policy
-              </span>
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+                <input
+                  type="text"
+                  placeholder="Filter loan, borrower, PIN..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  className="pl-8 pr-3 py-1 bg-slate-950 border border-slate-800 rounded-lg text-xs focus:outline-none focus:border-emerald-500"
+                />
+              </div>
             </div>
-            <div className="overflow-x-auto max-h-130">
+            <div className="overflow-x-auto max-h-115">
               <table className="w-full text-left text-xs">
                 <thead className="bg-slate-950/70 text-slate-400 sticky top-0">
                   <tr>
@@ -391,7 +463,7 @@ export default function DashboardPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/80">
-                  {cases.map((c) => (
+                  {filteredCases.map((c) => (
                     <tr key={c.case_id} className="hover:bg-slate-800/40">
                       <td className="px-4 py-3">
                         <div className="font-medium text-slate-200">
@@ -406,13 +478,11 @@ export default function DashboardPage() {
                           {c.loan.dpd}d
                         </div>
                         <div className="text-slate-400">
-                          ₹{c.loan.overdue_amount.toLocaleString("en-IN")}
+                          ₹
+                          {Number(c.loan.overdue_amount).toLocaleString(
+                            "en-IN",
+                          )}
                         </div>
-                        {c.loan.is_operational_default && (
-                          <span className="inline-block mt-0.5 px-1.5 py-0.2 bg-rose-500/15 text-rose-400 rounded text-[10px]">
-                            Op-Default
-                          </span>
-                        )}
                       </td>
                       <td className="px-4 py-3">
                         <span
@@ -426,9 +496,6 @@ export default function DashboardPage() {
                         >
                           {c.priority_score} ({c.priority_band})
                         </span>
-                        <div className="text-[10px] text-slate-400 mt-1">
-                          Conf: {c.data_confidence}%
-                        </div>
                       </td>
                       <td className="px-4 py-3">
                         <div className="text-slate-200 font-medium">
@@ -453,7 +520,6 @@ export default function DashboardPage() {
             </div>
           </div>
 
-          {/* Explainable Risk & Override Drawer */}
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-5">
             {!selectedCase ? (
               <div className="h-full flex flex-col items-center justify-center text-center text-slate-500 py-16">
@@ -462,8 +528,8 @@ export default function DashboardPage() {
                   Select any case to inspect
                 </p>
                 <p className="text-xs mt-1">
-                  View factor-level score reasons, override agent allocation, or
-                  test verified payment webhooks.
+                  View factor-level score reasons or override agent allocation
+                  with mandatory audit trail.
                 </p>
               </div>
             ) : (
@@ -484,7 +550,6 @@ export default function DashboardPage() {
                   </p>
                 </div>
 
-                {/* Explainable Reasons */}
                 {selectedCase.latest_risk_assessment && (
                   <div className="p-3.5 rounded-lg bg-slate-950 border border-slate-800 space-y-2">
                     <div className="flex justify-between text-xs font-semibold">
@@ -504,7 +569,6 @@ export default function DashboardPage() {
                   </div>
                 )}
 
-                {/* Manager Allocation Override */}
                 <form
                   onSubmit={handleReassign}
                   className="space-y-2.5 pt-2 border-t border-slate-800"
@@ -519,25 +583,17 @@ export default function DashboardPage() {
                     className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-xs"
                   >
                     <option value="">-- Select Eligible PIN Agent --</option>
-                    {selectedCase.recommended_agents?.map(
-                      (ag: {
-                        agent_id: string;
-                        agent_name: string;
-                        suitability_score: number;
-                        current_load: number;
-                        max_capacity: number;
-                      }) => (
-                        <option key={ag.agent_id} value={ag.agent_id}>
-                          {ag.agent_name} (Fit: {ag.suitability_score} · Load:{" "}
-                          {ag.current_load}/{ag.max_capacity})
-                        </option>
-                      ),
-                    )}
+                    {selectedCase.recommended_agents?.map((ag) => (
+                      <option key={ag.agent_id} value={ag.agent_id}>
+                        {ag.agent_name} (Fit: {ag.suitability_score} · Load:{" "}
+                        {ag.current_load}/{ag.max_capacity})
+                      </option>
+                    ))}
                   </select>
                   <input
                     type="text"
                     required
-                    placeholder="Mandatory audit reason (e.g., Language match / VIP escalation)"
+                    placeholder="Mandatory audit reason..."
                     value={overrideReason}
                     onChange={(e) => setOverrideReason(e.target.value)}
                     className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-xs"
@@ -549,47 +605,138 @@ export default function DashboardPage() {
                     Assign / Override with Audit Log
                   </button>
                 </form>
-
-                {/* Verified Payment & Duplicate Webhook Proof */}
-                <div className="space-y-2 pt-2 border-t border-slate-800">
-                  <p className="text-xs font-semibold flex items-center gap-1.5 text-slate-200">
-                    <CreditCard className="w-4 h-4 text-emerald-400" /> Payment
-                    Reconciliation Proof
-                  </p>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => handleSimulateGatewayPayment(false)}
-                      className="py-2 px-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-medium"
-                    >
-                      Verify EMI Payment
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleSimulateGatewayPayment(true)}
-                      className="py-2 px-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded-lg text-xs font-medium"
-                    >
-                      Test Replay Webhook
-                    </button>
-                  </div>
-                  {paymentSimMsg && (
-                    <p className="p-2.5 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-[11px]">
-                      <CheckCircle2 className="w-3.5 h-3.5 inline mr-1" />
-                      {paymentSimMsg}
-                    </p>
-                  )}
-                </div>
               </>
             )}
           </div>
         </div>
 
-        {/* Hash-Chained Audit Flight Recorder */}
+        {/* Governance Row: Settlement Approvals + Grievance Redressal */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+            <h2 className="text-sm font-semibold flex items-center gap-2 mb-3">
+              <Scale className="w-4 h-4 text-amber-400" /> Settlement & Waiver
+              Approvals ({settlements.length})
+            </h2>
+            {settlements.length === 0 ? (
+              <p className="text-xs text-slate-500 py-6 text-center">
+                No settlement or waiver requests pending.
+              </p>
+            ) : (
+              <div className="space-y-2.5 max-h-60 overflow-y-auto">
+                {settlements.map((s) => (
+                  <div
+                    key={s.id}
+                    className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-xs flex items-center justify-between gap-3"
+                  >
+                    <div>
+                      <p className="font-semibold text-slate-200">
+                        Offer ₹{s.proposed_settlement_amount}{" "}
+                        <span className="text-amber-400">
+                          ({s.waiver_percentage}% waiver)
+                        </span>
+                      </p>
+                      <p className="text-slate-400 mt-0.5">
+                        {s.request_reason}
+                      </p>
+                      <span className="inline-block mt-1 px-2 py-0.5 rounded bg-slate-800 text-[10px]">
+                        {s.status}
+                      </span>
+                    </div>
+                    {s.status === "PENDING_APPROVAL" && (
+                      <div className="flex gap-1.5 shrink-0">
+                        <button
+                          onClick={() =>
+                            handleSettlementDecision(s.id, "APPROVED")
+                          }
+                          className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded font-medium"
+                        >
+                          Approve
+                        </button>
+                        <button
+                          onClick={() =>
+                            handleSettlementDecision(s.id, "REJECTED")
+                          }
+                          className="px-2.5 py-1 bg-rose-600/80 hover:bg-rose-600 text-white rounded font-medium"
+                        >
+                          Reject
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+            <h2 className="text-sm font-semibold flex items-center gap-2 mb-3">
+              <AlertOctagon className="w-4 h-4 text-rose-400" /> Borrower
+              Grievance Monitor ({grievances.length})
+            </h2>
+            {grievances.length === 0 ? (
+              <p className="text-xs text-slate-500 py-6 text-center">
+                No borrower grievances logged.
+              </p>
+            ) : (
+              <div className="space-y-2.5 max-h-60 overflow-y-auto">
+                {grievances.map((g) => (
+                  <div
+                    key={g.id}
+                    className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-xs flex items-center justify-between gap-3"
+                  >
+                    <div>
+                      <p className="font-semibold text-rose-300">
+                        {g.category}
+                      </p>
+                      <p className="text-slate-400 mt-0.5">
+                        SLA Due: {g.sla_due_date} · Status: {g.status}
+                      </p>
+                    </div>
+                    {g.status !== "RESOLVED" && (
+                      <button
+                        onClick={() => handleResolveGrievance(g.id)}
+                        className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded font-medium shrink-0"
+                      >
+                        Resolve
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Hash-Chained Audit Flight Recorder with Tamper Verification */}
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
-          <h2 className="text-sm font-semibold flex items-center gap-2 mb-3">
-            <Lock className="w-4 h-4 text-emerald-400" /> Tamper-Evident Audit
-            Flight Recorder (SHA-256 Hash-Chained)
-          </h2>
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <h2 className="text-sm font-semibold flex items-center gap-2">
+              <Lock className="w-4 h-4 text-emerald-400" /> Tamper-Evident Audit
+              Flight Recorder (SHA-256 Hash-Chained)
+            </h2>
+            <div className="flex items-center gap-3">
+              {chainStatus && (
+                <span
+                  className={`text-xs px-2.5 py-1 rounded-full font-semibold ${
+                    chainStatus.valid
+                      ? "bg-emerald-500/15 text-emerald-400 border border-emerald-500/30"
+                      : "bg-rose-500/15 text-rose-400 border border-rose-500/30"
+                  }`}
+                >
+                  {chainStatus.valid
+                    ? `Verified Intact (${chainStatus.checked_events} links)`
+                    : `TAMPER DETECTED: ${chainStatus.reason}`}
+                </span>
+              )}
+              <button
+                onClick={handleVerifyAuditChain}
+                className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg text-xs font-medium text-emerald-400 flex items-center gap-1.5"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" /> Verify SHA-256 Chain
+              </button>
+            </div>
+          </div>
+
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="text-slate-400 border-b border-slate-800">
