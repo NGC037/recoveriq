@@ -43,7 +43,7 @@ def calculate_risk_and_channel(
     final_score = round(weighted_sum / available_weight, 2) if available_weight > 0 else 0.0
 
     # Band classification
-    if final_score >= 70.0:
+    if final_score >= 70.0 or loan.dpd >= 90:
         band = "HIGH"
     elif final_score >= 40.0:
         band = "MEDIUM"

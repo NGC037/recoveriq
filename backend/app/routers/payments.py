@@ -65,6 +65,7 @@ async def create_payment_intent(
         spot_otp_hash=otp_hash
     )
     db.add(payment)
+    await db.flush()
     case.state = "PAYMENT_PENDING"
     case.version += 1
 
