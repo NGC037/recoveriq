@@ -38,6 +38,7 @@ async def seed():
         agents = []
         for i in range(9):
             b = BRANCHES[i % 3]
+            perf = 96.0 if i == 0 else round(random.uniform(72.0, 90.0), 1)
             agent = User(
                 tenant_id=tenant.id,
                 email=f"agent{i+1}@recoveriq.in",
@@ -48,7 +49,7 @@ async def seed():
                 pin_codes=b["pins"],
                 languages=["en", "hi", "mr"] if i % 2 == 0 else ["en", "hi"],
                 max_capacity=20,
-                performance_score=round(random.uniform(72.0, 95.0), 1),
+                performance_score=perf,
                 is_on_leave=(i == 8)  # Agent 9 on leave to test exclusion
             )
             agents.append(agent)

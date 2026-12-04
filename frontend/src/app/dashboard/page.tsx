@@ -527,10 +527,10 @@ export default function DashboardPage() {
                         current_load: number;
                         max_capacity: number;
                       }) => (
-                      <option key={ag.agent_id} value={ag.agent_id}>
-                        {ag.agent_name} (Fit: {ag.suitability_score} · Load:{" "}
-                        {ag.current_load}/{ag.max_capacity})
-                      </option>
+                        <option key={ag.agent_id} value={ag.agent_id}>
+                          {ag.agent_name} (Fit: {ag.suitability_score} · Load:{" "}
+                          {ag.current_load}/{ag.max_capacity})
+                        </option>
                       ),
                     )}
                   </select>
