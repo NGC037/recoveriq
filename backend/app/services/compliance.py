@@ -4,7 +4,13 @@ from typing import Mapping
 
 def is_within_contact_window(policy_config: Mapping[str, object] | None, at: datetime | time | int | None = None) -> bool:
     """Return whether a contact time is outside configured quiet hours."""
+    if isinstance(policy_config, int) and at is None:
+        at = policy_config
+        policy_config = None
+
     policy = policy_config or {}
+    if not isinstance(policy, Mapping):
+        policy = {}
     start = int(policy.get("quiet_hours_start", 19))
     end = int(policy.get("quiet_hours_end", 8))
 

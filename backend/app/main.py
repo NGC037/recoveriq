@@ -3,6 +3,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import settings
 from app.routers import auth, imports, cases, field, payments, dashboards
+from app.routers import auth, imports, cases, field, payments, dashboards, consent, settlements
 
 app = FastAPI(
     title=settings.APP_NAME,
@@ -31,6 +32,8 @@ app.include_router(cases.router, prefix="/api/v1")
 app.include_router(field.router, prefix="/api/v1")
 app.include_router(payments.router, prefix="/api/v1")
 app.include_router(dashboards.router, prefix="/api/v1")
+app.include_router(consent.router, prefix="/api/v1")
+app.include_router(settlements.router, prefix="/api/v1")
 
 @app.get("/api/v1/health")
 async def health_check():
