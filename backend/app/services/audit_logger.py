@@ -39,7 +39,8 @@ async def log_audit_event(
         return value
 
     clean_payload = serialize_value(payload or {})
-    canonical_str = f"{prev_hash}|{tenant_id}|{actor_id}|{action}|{entity_type}|{entity_id}|{json.dumps(clean_payload, sort_keys=True)}|{now.isoformat()}"
+    canonical_timestamp = now.replace(tzinfo=None).isoformat()
+    canonical_str = f"{prev_hash}|{tenant_id}|{actor_id}|{action}|{entity_type}|{entity_id}|{json.dumps(clean_payload, sort_keys=True)}|{canonical_timestamp}"
     curr_hash = hashlib.sha256(canonical_str.encode("utf-8")).hexdigest()
 
     event = AuditEvent(

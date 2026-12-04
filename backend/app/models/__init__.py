@@ -8,3 +8,5 @@ from app.models.finance import Payment
 from app.models.audit import AuditEvent
 from app.models.consent import BorrowerConsent, CommunicationLog
 from app.models.settlement import SettlementOffer
+from app.models.agency import RecoveryAgency, AgentCertification
+from app.models.grievance import GrievanceTicket
