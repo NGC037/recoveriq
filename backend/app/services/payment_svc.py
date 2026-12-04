@@ -1,8 +1,9 @@
 import hmac
 import hashlib
 import os
-import random
-from datetime import datetime, timezone
+import secrets
+from decimal import Decimal
+from datetime import datetime, timedelta, timezone
 import qrcode
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
@@ -11,36 +12,39 @@ from app.core.config import settings
 RECEIPT_DIR = "receipts"
 os.makedirs(RECEIPT_DIR, exist_ok=True)
 
+def generate_spot_cash_otp() -> tuple[str, str, datetime]:
+    """Generate a cryptographically secure 6-digit OTP, hash, and expiry."""
+    otp = f"{secrets.randbelow(900000) + 100000}"
+    salted = f"{settings.SECRET_KEY}:{otp}".encode("utf-8")
+    otp_hash = hashlib.sha256(salted).hexdigest()
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=settings.OTP_EXPIRY_SECONDS)
+    return otp, otp_hash, expires_at
+
+
 def verify_razorpay_signature(raw_body: bytes, received_signature: str) -> bool:
     if not settings.RAZORPAY_WEBHOOK_SECRET:
         return False
     expected = hmac.new(
         settings.RAZORPAY_WEBHOOK_SECRET.encode("utf-8"),
         raw_body,
-        hashlib.sha256
+        hashlib.sha256,
     ).hexdigest()
     return hmac.compare_digest(expected, received_signature)
 
-def generate_spot_cash_otp() -> tuple[str, str]:
-    otp = f"{random.randint(1000, 9999)}"
-    otp_hash = hashlib.sha256(otp.encode("utf-8")).hexdigest()
-    return otp, otp_hash
-
 def verify_spot_cash_otp(plain_otp: str, stored_hash: str) -> bool:
-    return hmac.compare_digest(
-        hashlib.sha256(plain_otp.strip().encode("utf-8")).hexdigest(),
-        stored_hash
-    )
+    salted = f"{settings.SECRET_KEY}:{plain_otp.strip()}".encode("utf-8")
+    candidate_hash = hashlib.sha256(salted).hexdigest()
+    return hmac.compare_digest(candidate_hash, stored_hash)
 
 def generate_qr_signed_receipt(
     payment_id: str,
     gateway_ref: str,
     loan_ref: str,
     borrower_name: str,
-    amount: float,
+    amount: Decimal,
     verified_at: datetime
 ) -> tuple[str, str]:
-    """Generates a PDF receipt with an embedded SHA-256 verification QR code."""
+    """Generates a PDF receipt with an embedded SHA-256 verification QR code using exact Decimal string."""
     sig_payload = f"{payment_id}|{gateway_ref}|{loan_ref}|{amount:.2f}|{verified_at.isoformat()}|{settings.SECRET_KEY}"
     qr_hash = hashlib.sha256(sig_payload.encode("utf-8")).hexdigest()
 

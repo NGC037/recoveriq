@@ -8,11 +8,20 @@ class Settings(BaseSettings):
     DATABASE_URL: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/recoveriq_db"
     REDIS_URL: str = "redis://localhost:6379/0"
 
+    # Gateway & Financial Security Controls
     RAZORPAY_KEY_ID: str = ""
     RAZORPAY_KEY_SECRET: str = ""
     RAZORPAY_WEBHOOK_SECRET: str = ""
+    OTP_EXPIRY_SECONDS: int = 600
+    OTP_MAX_ATTEMPTS: int = 3
+
+    # External Intelligence & Messaging
     SARVAM_API_SUBSCRIPTION_KEY: str = ""
     GEMINI_API_KEY: str = ""
+    TWILIO_ACCOUNT_SID: str = ""
+    TWILIO_AUTH_TOKEN: str = ""
+    TWILIO_WHATSAPP_NUMBER: str = ""
+    RESEND_API_KEY: str = ""
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

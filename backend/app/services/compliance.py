@@ -26,10 +26,41 @@ def is_within_contact_window(policy_config: Mapping[str, object] | None, at: dat
 
 def check_nudge_eligibility(
     policy_config: Mapping[str, object] | None,
-    nudges_today: int = 0,
+    channel: str | None = None,
+    hour_24: int | None = None,
+    sent_today_count: int = 0,
+    daily_cap: int | None = None,
+    nudges_today: int | None = None,
     consent_granted: bool = True,
-) -> bool:
-    """Return whether another policy-compliant nudge may be sent."""
+):
+    """Return (allowed, reason) for a policy-compliant borrower nudge."""
     policy = policy_config or {}
-    daily_cap = int(policy.get("daily_nudge_cap", 2))
-    return bool(consent_granted) and nudges_today < daily_cap
+    if isinstance(policy_config, Mapping) and channel:
+        consent = policy_config.get(channel)
+        if consent is False:
+            return False, f"BLOCKED_OPT_OUT:{channel}"
+        if consent is not True:
+            consent_granted = False
+
+    if nudges_today is not None:
+        sent_today_count = nudges_today
+
+    start = int(policy.get("quiet_hours_start", 19))
+    end = int(policy.get("quiet_hours_end", 8))
+    if hour_24 is not None:
+        hour_24 = int(hour_24) % 24
+        in_quiet_hours = (
+            start <= hour_24 < end if start < end
+            else hour_24 >= start or hour_24 < end
+        )
+        if in_quiet_hours:
+            return False, "BLOCKED_QUIET_HOURS"
+
+    effective_cap = daily_cap if daily_cap is not None else int(policy.get("daily_nudge_cap", 2))
+    if sent_today_count >= effective_cap:
+        return False, "BLOCKED_FREQUENCY_CAP"
+
+    if not consent_granted:
+        return False, f"BLOCKED_OPT_OUT:{channel or 'channel'}"
+
+    return True, "PERMITTED"

@@ -1,6 +1,7 @@
 import uuid
+from decimal import Decimal
 from datetime import datetime, date, timezone
-from sqlalchemy import String, Float, Integer, Boolean, Date, DateTime, ForeignKey, UniqueConstraint, JSON
+from sqlalchemy import String, Float, Numeric, Integer, Boolean, Date, DateTime, ForeignKey, UniqueConstraint, JSON
 from sqlalchemy.orm import Mapped, mapped_column
 from app.core.database import Base
 
@@ -33,8 +34,8 @@ class LoanAccount(Base):
     borrower_id: Mapped[str] = mapped_column(String(36), ForeignKey("borrowers.id"), index=True, nullable=False)
     lender_loan_ref: Mapped[str] = mapped_column(String(100), nullable=False)
     product_type: Mapped[str] = mapped_column(String(50), default="Personal Loan")
-    emi_amount: Mapped[float] = mapped_column(Float, nullable=False)
-    overdue_amount: Mapped[float] = mapped_column(Float, nullable=False)
+    emi_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    overdue_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
     due_date: Mapped[date] = mapped_column(Date, nullable=False)
     dpd: Mapped[int] = mapped_column(Integer, nullable=False)
     missed_emi_count: Mapped[int] = mapped_column(Integer, default=1)

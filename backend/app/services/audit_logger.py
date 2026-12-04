@@ -1,5 +1,6 @@
 import hashlib
 import json
+from decimal import Decimal
 from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, desc
@@ -27,7 +28,17 @@ async def log_audit_event(
     prev_hash = result.scalar_one_or_none() or GENESIS_HASH
 
     now = datetime.now(timezone.utc)
-    clean_payload = payload or {}
+
+    def serialize_value(value):
+        if isinstance(value, Decimal):
+            return str(value)
+        if isinstance(value, dict):
+            return {key: serialize_value(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [serialize_value(item) for item in value]
+        return value
+
+    clean_payload = serialize_value(payload or {})
     canonical_str = f"{prev_hash}|{tenant_id}|{actor_id}|{action}|{entity_type}|{entity_id}|{json.dumps(clean_payload, sort_keys=True)}|{now.isoformat()}"
     curr_hash = hashlib.sha256(canonical_str.encode("utf-8")).hexdigest()
 

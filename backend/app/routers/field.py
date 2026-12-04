@@ -1,15 +1,14 @@
 import os
 import uuid
-from datetime import date, datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
-from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from app.core.database import get_db
 from app.core.security import get_current_user
+from app.core.permissions import authorize_case_access
 from app.models.tenant import User
-from app.models.case import RecoveryCase
 from app.models.field import VisitLog, BorrowerNote, PromiseToPay
+from app.schemas.field import VisitCreate, NoteCreate, PTPCreate, OfflineSyncBatch, OfflineVisitEvent, OfflineNoteEvent
 from app.intelligence.stt_service import transcribe_audio_file
 from app.intelligence.sentiment import analyze_borrower_statement
 from app.services.audit_logger import log_audit_event
@@ -18,27 +17,6 @@ router = APIRouter(tags=["Field Execution & Sync"])
 UPLOAD_DIR = "uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
-class VisitCreate(BaseModel):
-    client_event_id: str
-    latitude: float | None = None
-    longitude: float | None = None
-    accuracy_meters: float | None = None
-    is_mock_location: bool = False
-    outcome: str  # MET_BORROWER, DOOR_LOCKED, REFUSED_TO_PAY, DISPUTE_RAISED, HARDSHIP_REPORTED
-    is_sos_triggered: bool = False
-
-class NoteCreate(BaseModel):
-    client_event_id: str
-    language: str = "hi"
-    raw_text: str
-
-class PTPCreate(BaseModel):
-    promised_amount: float
-    promised_date: date
-
-class OfflineSyncBatch(BaseModel):
-    events: list[dict]
-
 @router.post("/cases/{case_id}/visits")
 async def record_visit(
     case_id: str,
@@ -46,20 +24,15 @@ async def record_visit(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    # Idempotency check
+    case, _, _ = await authorize_case_access(db, case_id, current_user, require_write=True, lock_row=True)
+
+    event_id_str = str(body.client_event_id)
     existing = (await db.execute(
-        select(VisitLog).where(VisitLog.client_event_id == body.client_event_id)
+        select(VisitLog).where(VisitLog.client_event_id == event_id_str)
     )).scalar_one_or_none()
     if existing:
         return {"status": "already_synced", "visit_id": existing.id}
 
-    case = (await db.execute(
-        select(RecoveryCase).where(RecoveryCase.id == case_id, RecoveryCase.tenant_id == current_user.tenant_id)
-    )).scalar_one_or_none()
-    if not case:
-        raise HTTPException(status_code=404, detail="Case not found")
-
-    # Determine GPS verification state without fabricating coordinates
     if body.is_mock_location:
         gps_status = "MOCK_FLAGGED"
     elif body.latitude is None or body.longitude is None:
@@ -73,7 +46,7 @@ async def record_visit(
         tenant_id=current_user.tenant_id,
         case_id=case.id,
         agent_id=current_user.id,
-        client_event_id=body.client_event_id,
+        client_event_id=event_id_str,
         latitude=body.latitude,
         longitude=body.longitude,
         accuracy_meters=body.accuracy_meters,
@@ -83,7 +56,6 @@ async def record_visit(
     )
     db.add(visit)
 
-    # Route disputes or hardships to human review immediately
     if body.outcome == "DISPUTE_RAISED":
         case.state = "DISPUTED"
         case.recommended_channel = "HUMAN_REVIEW_HOLD"
@@ -107,8 +79,11 @@ async def add_text_note(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    case, _, _ = await authorize_case_access(db, case_id, current_user, require_write=True)
+
+    event_id_str = str(body.client_event_id)
     existing = (await db.execute(
-        select(BorrowerNote).where(BorrowerNote.client_event_id == body.client_event_id)
+        select(BorrowerNote).where(BorrowerNote.client_event_id == event_id_str)
     )).scalar_one_or_none()
     if existing:
         return {"status": "already_synced", "note_id": existing.id}
@@ -116,9 +91,9 @@ async def add_text_note(
     sentiment = await analyze_borrower_statement(body.raw_text)
     note = BorrowerNote(
         tenant_id=current_user.tenant_id,
-        case_id=case_id,
+        case_id=case.id,
         author_id=current_user.id,
-        client_event_id=body.client_event_id,
+        client_event_id=event_id_str,
         language=body.language,
         raw_text=body.raw_text,
         transcript=body.raw_text,
@@ -129,7 +104,7 @@ async def add_text_note(
     )
     db.add(note)
     await log_audit_event(
-        db, current_user.tenant_id, current_user.id, "BORROWER_NOTE_CAPTURED", "RecoveryCase", case_id,
+        db, current_user.tenant_id, current_user.id, "BORROWER_NOTE_CAPTURED", "RecoveryCase", case.id,
         {"sentiment": sentiment["sentiment_label"], "reason": sentiment["reason_category"], "coercion_flag": sentiment["has_coercion_or_abuse"]}
     )
     await db.commit()
@@ -138,13 +113,18 @@ async def add_text_note(
 @router.post("/cases/{case_id}/voice-notes")
 async def upload_voice_note(
     case_id: str,
-    client_event_id: str = Form(...),
+    client_event_id: uuid.UUID = Form(...),
     language: str = Form("hi-IN"),
     audio: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    case, _, _ = await authorize_case_access(db, case_id, current_user, require_write=True)
+
     file_ext = os.path.splitext(audio.filename or "note.webm")[1] or ".webm"
+    if file_ext.lower() not in {".webm", ".wav", ".mp3", ".ogg", ".m4a"}:
+        raise HTTPException(status_code=400, detail="Unsupported audio format.")
+
     saved_path = os.path.join(UPLOAD_DIR, f"{uuid.uuid4()}{file_ext}")
     with open(saved_path, "wb") as f:
         f.write(await audio.read())
@@ -154,9 +134,9 @@ async def upload_voice_note(
 
     note = BorrowerNote(
         tenant_id=current_user.tenant_id,
-        case_id=case_id,
+        case_id=case.id,
         author_id=current_user.id,
-        client_event_id=client_event_id,
+        client_event_id=str(client_event_id),
         language=language,
         audio_path=saved_path,
         transcript=stt_res.get("transcript"),
@@ -167,7 +147,7 @@ async def upload_voice_note(
     )
     db.add(note)
     await log_audit_event(
-        db, current_user.tenant_id, current_user.id, "VOICE_NOTE_TRANSCRIBED", "RecoveryCase", case_id,
+        db, current_user.tenant_id, current_user.id, "VOICE_NOTE_TRANSCRIBED", "RecoveryCase", case.id,
         {"stt_status": stt_res["status"], "sentiment": sentiment["sentiment_label"]}
     )
     await db.commit()
@@ -185,11 +165,7 @@ async def create_ptp(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    case = (await db.execute(
-        select(RecoveryCase).where(RecoveryCase.id == case_id, RecoveryCase.tenant_id == current_user.tenant_id)
-    )).scalar_one_or_none()
-    if not case:
-        raise HTTPException(status_code=404, detail="Case not found")
+    case, _, _ = await authorize_case_access(db, case_id, current_user, require_write=True, lock_row=True)
 
     ptp = PromiseToPay(
         tenant_id=current_user.tenant_id,
@@ -205,7 +181,7 @@ async def create_ptp(
 
     await log_audit_event(
         db, current_user.tenant_id, current_user.id, "PTP_CREATED", "RecoveryCase", case.id,
-        {"amount": body.promised_amount, "promised_date": body.promised_date.isoformat()}
+        {"amount": str(body.promised_amount), "promised_date": body.promised_date.isoformat()}
     )
     await db.commit()
     return {"status": "created", "ptp_id": ptp.id, "case_state": case.state}
@@ -216,70 +192,83 @@ async def sync_offline_events(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """Idempotent batch synchronization for offline PWA actions."""
+    """Typed, assignment-authorized, idempotent offline event synchronization."""
     results = []
     for ev in batch.events:
-        ev_type = ev.get("type")
-        case_id = ev.get("case_id")
-        client_event_id = ev.get("client_event_id")
-        expected_version = ev.get("expected_version")
-
-        case = (await db.execute(
-            select(RecoveryCase).where(RecoveryCase.id == case_id, RecoveryCase.tenant_id == current_user.tenant_id)
-        )).scalar_one_or_none()
-        if not case:
-            results.append({"client_event_id": client_event_id, "status": "ERROR_CASE_NOT_FOUND"})
+        event_id_str = str(ev.client_event_id)
+        try:
+            case, _, _ = await authorize_case_access(db, ev.case_id, current_user, require_write=True, lock_row=True)
+        except HTTPException as exc:
+            results.append({"client_event_id": event_id_str, "status": f"DENIED_{exc.status_code}"})
             continue
 
-        # Detect concurrent manager modification conflict
-        if expected_version and case.version > expected_version:
+        if ev.expected_version and case.version > ev.expected_version:
             results.append({
-                "client_event_id": client_event_id,
+                "client_event_id": event_id_str,
                 "status": "CONFLICT_VERSION_MISMATCH",
                 "server_version": case.version,
                 "server_state": case.state
             })
             continue
 
-        if ev_type == "VISIT":
-            exists = (await db.execute(select(VisitLog).where(VisitLog.client_event_id == client_event_id))).scalar_one_or_none()
+        if isinstance(ev, OfflineVisitEvent):
+            exists = (await db.execute(select(VisitLog).where(VisitLog.client_event_id == event_id_str))).scalar_one_or_none()
             if exists:
-                results.append({"client_event_id": client_event_id, "status": "DEDUPLICATED"})
+                results.append({"client_event_id": event_id_str, "status": "DEDUPLICATED"})
                 continue
+
+            if ev.is_mock_location:
+                gps_status = "MOCK_FLAGGED"
+            elif ev.latitude is None or ev.longitude is None:
+                gps_status = "UNVERIFIED"
+            elif (ev.accuracy_meters or 999) <= 50:
+                gps_status = "VERIFIED"
+            else:
+                gps_status = "APPROXIMATE"
+
             db.add(VisitLog(
                 tenant_id=current_user.tenant_id,
                 case_id=case.id,
                 agent_id=current_user.id,
-                client_event_id=client_event_id,
-                latitude=ev.get("latitude"),
-                longitude=ev.get("longitude"),
-                accuracy_meters=ev.get("accuracy_meters"),
-                gps_status=ev.get("gps_status", "UNVERIFIED"),
-                outcome=ev.get("outcome", "MET_BORROWER")
+                client_event_id=event_id_str,
+                latitude=ev.latitude,
+                longitude=ev.longitude,
+                accuracy_meters=ev.accuracy_meters,
+                gps_status=gps_status,
+                outcome=ev.outcome
             ))
             case.version += 1
-            results.append({"client_event_id": client_event_id, "status": "SYNCED"})
+            await log_audit_event(
+                db, current_user.tenant_id, current_user.id, "OFFLINE_VISIT_SYNCED", "RecoveryCase", case.id,
+                {"client_event_id": event_id_str, "gps_status": gps_status}
+            )
+            results.append({"client_event_id": event_id_str, "status": "SYNCED"})
 
-        elif ev_type == "NOTE":
-            exists = (await db.execute(select(BorrowerNote).where(BorrowerNote.client_event_id == client_event_id))).scalar_one_or_none()
+        elif isinstance(ev, OfflineNoteEvent):
+            exists = (await db.execute(select(BorrowerNote).where(BorrowerNote.client_event_id == event_id_str))).scalar_one_or_none()
             if exists:
-                results.append({"client_event_id": client_event_id, "status": "DEDUPLICATED"})
+                results.append({"client_event_id": event_id_str, "status": "DEDUPLICATED"})
                 continue
-            sentiment = await analyze_borrower_statement(ev.get("raw_text", ""))
+
+            sentiment = await analyze_borrower_statement(ev.raw_text)
             db.add(BorrowerNote(
                 tenant_id=current_user.tenant_id,
                 case_id=case.id,
                 author_id=current_user.id,
-                client_event_id=client_event_id,
-                language=ev.get("language", "hi"),
-                raw_text=ev.get("raw_text"),
-                transcript=ev.get("raw_text"),
+                client_event_id=event_id_str,
+                language=ev.language,
+                raw_text=ev.raw_text,
+                transcript=ev.raw_text,
                 transcript_status="APPROVED",
                 sentiment_label=sentiment["sentiment_label"],
                 reason_category=sentiment["reason_category"],
                 sentiment_confidence=sentiment["confidence"]
             ))
-            results.append({"client_event_id": client_event_id, "status": "SYNCED"})
+            await log_audit_event(
+                db, current_user.tenant_id, current_user.id, "OFFLINE_NOTE_SYNCED", "RecoveryCase", case.id,
+                {"client_event_id": event_id_str, "sentiment": sentiment["sentiment_label"]}
+            )
+            results.append({"client_event_id": event_id_str, "status": "SYNCED"})
 
     await db.commit()
     return {"synced_count": len(results), "results": results}
