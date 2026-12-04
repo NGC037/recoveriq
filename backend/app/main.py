@@ -2,7 +2,7 @@ import uuid
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import settings
-from app.routers import auth, imports, cases
+from app.routers import auth, imports, cases, field, payments, dashboards
 
 app = FastAPI(
     title=settings.APP_NAME,
@@ -28,6 +28,9 @@ async def add_correlation_id(request: Request, call_next):
 app.include_router(auth.router, prefix="/api/v1")
 app.include_router(imports.router, prefix="/api/v1")
 app.include_router(cases.router, prefix="/api/v1")
+app.include_router(field.router, prefix="/api/v1")
+app.include_router(payments.router, prefix="/api/v1")
+app.include_router(dashboards.router, prefix="/api/v1")
 
 @app.get("/api/v1/health")
 async def health_check():

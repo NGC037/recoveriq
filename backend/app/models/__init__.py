@@ -2,5 +2,6 @@ from app.core.database import Base
 from app.models.tenant import Tenant, User
 from app.models.loan import Borrower, LoanAccount
 from app.models.case import RecoveryCase, RiskAssessment, AgentAssignment
+from app.models.field import VisitLog, BorrowerNote, PromiseToPay
 from app.models.finance import Payment
 from app.models.audit import AuditEvent
