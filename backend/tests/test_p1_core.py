@@ -203,3 +203,95 @@ async def test_p1_state_machine_and_ptp_expiry_worker(p1_env):
 
         broken_count = await process_expired_ptps(db, p1_env["tenant_id"])
         assert broken_count == 1
+
+@pytest.mark.asyncio
+async def test_p1_1_grievance_hold_and_explicit_release_workflow(p1_env):
+    """P1.1: Resolving a grievance keeps case in HUMAN_REVIEW until manager releases hold."""
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        agent_tok = await _login(client, "agent@p1.in")
+        l1_tok = await _login(client, "l1@p1.in")
+
+        # Open grievance -> case enters HUMAN_REVIEW
+        g = await client.post(
+            "/api/v1/grievances",
+            json={
+                "case_id": p1_env["case_id"],
+                "category": "QUIET_HOUR_VIOLATION",
+                "description": "Borrower reported late evening call.",
+            },
+            headers={"Authorization": f"Bearer {agent_tok}"},
+        )
+        assert g.status_code == 200
+        assert g.json()["case_state"] == "HUMAN_REVIEW"
+        tid = g.json()["ticket_id"]
+
+        # Resolve ticket -> case MUST stay in HUMAN_REVIEW until explicit release
+        res = await client.post(
+            f"/api/v1/grievances/{tid}/resolve",
+            json={"action": "RESOLVE", "resolution_notes": "Agent counseled and schedule corrected."},
+            headers={"Authorization": f"Bearer {l1_tok}"},
+        )
+        assert res.status_code == 200
+        assert res.json()["status"] == "RESOLVED"
+
+        case_mid = await client.get(f"/api/v1/cases/{p1_env['case_id']}", headers={"Authorization": f"Bearer {l1_tok}"})
+        assert case_mid.json()["case"]["state"] == "HUMAN_REVIEW"
+
+        # Explicit hold release -> case returns to IN_PROGRESS
+        rel = await client.post(
+            f"/api/v1/grievances/{tid}/release",
+            json={"resume_state": "IN_PROGRESS", "release_notes": "Verified quiet hours compliance; safe to resume."},
+            headers={"Authorization": f"Bearer {l1_tok}"},
+        )
+        assert rel.status_code == 200
+        assert rel.json()["case_state"] == "IN_PROGRESS"
+
+@pytest.mark.asyncio
+async def test_p1_2_worker_retry_dlq_and_idempotency():
+    """P1.2: Worker consumer retries failing tasks, routes exhausted tasks to DLQ, and deduplicates completed jobs."""
+    import json
+    from unittest.mock import patch, AsyncMock
+    from app.workers.consumer import process_one_job
+    from app.workers.queue import DLQ_KEY, COMPLETED_SET, STATUS_HASH
+
+    class FakeRedis:
+        def __init__(self):
+            self.sets = {}
+            self.hashes = {}
+            self.lists = {}
+            self.zsets = {}
+
+        async def sismember(self, k, v):
+            return v in self.sets.get(k, set())
+
+        async def sadd(self, k, v):
+            self.sets.setdefault(k, set()).add(v)
+
+        async def hset(self, k, f, v):
+            self.hashes.setdefault(k, {})[f] = v
+
+        async def lpush(self, k, v):
+            self.lists.setdefault(k, []).insert(0, v)
+
+        async def zadd(self, k, mapping):
+            self.zsets.setdefault(k, {}).update(mapping)
+
+    fake_redis = FakeRedis()
+    job = json.dumps({"job_id": "job-retry-1", "task_name": "UNKNOWN_TASK", "attempts": 0, "max_retries": 2})
+
+    # Attempt 1 -> scheduled for retry
+    st1 = await process_one_job(fake_redis, job)
+    assert st1 == "RETRY_SCHEDULED"
+
+    # Attempt 2 -> hits max_retries=2 -> moved to DLQ
+    job_attempt_2 = json.dumps({"job_id": "job-retry-1", "task_name": "UNKNOWN_TASK", "attempts": 1, "max_retries": 2})
+    st2 = await process_one_job(fake_redis, job_attempt_2)
+    assert st2 == "DEAD_LETTER"
+    assert len(fake_redis.lists[DLQ_KEY]) == 1
+
+    # Completed job idempotency check
+    await fake_redis.sadd(COMPLETED_SET, "job-done-1")
+    st_dup = await process_one_job(fake_redis, json.dumps({"job_id": "job-done-1", "task_name": "SWEEP_EXPIRED_PTPS"}))
+    assert st_dup == "DEDUPLICATED"
+    assert fake_redis.hashes[STATUS_HASH]["job-done-1"] == "DEDUPLICATED"

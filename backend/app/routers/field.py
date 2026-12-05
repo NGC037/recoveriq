@@ -12,6 +12,7 @@ from app.schemas.field import VisitCreate, NoteCreate, PTPCreate, OfflineSyncBat
 from app.intelligence.stt_service import transcribe_audio_file
 from app.intelligence.sentiment import analyze_borrower_statement
 from app.services.audit_logger import log_audit_event
+from app.services.state_machine import transition_case_state
 
 router = APIRouter(tags=["Field Execution & Sync"])
 UPLOAD_DIR = "uploads"
@@ -56,14 +57,27 @@ async def record_visit(
     )
     db.add(visit)
 
+    version_before = case.version
     if body.outcome == "DISPUTE_RAISED":
-        case.state = "DISPUTED"
+        await transition_case_state(
+            db, case, "DISPUTED", actor_id=current_user.id,
+            reason="DISPUTE_RAISED", source="FIELD"
+        )
         case.recommended_channel = "HUMAN_REVIEW_HOLD"
     elif body.outcome == "HARDSHIP_REPORTED":
-        case.state = "HARDSHIP"
+        await transition_case_state(
+            db, case, "HARDSHIP", actor_id=current_user.id,
+            reason="HARDSHIP_REPORTED", source="FIELD"
+        )
         case.recommended_channel = "HUMAN_REVIEW_HOLD"
+    elif case.state in {"NEW", "SCORED", "ALLOCATED", "ASSIGNED", "FIELD_ASSIGNED"}:
+        await transition_case_state(
+            db, case, "IN_PROGRESS", actor_id=current_user.id,
+            reason="FIELD_VISIT_RECORDED", source="FIELD"
+        )
 
-    case.version += 1
+    if case.version == version_before:
+        case.version += 1
     action_name = "AGENT_SAFETY_SOS_ALERT" if body.is_sos_triggered else "FIELD_VISIT_LOGGED"
     await log_audit_event(
         db, current_user.tenant_id, current_user.id, action_name, "RecoveryCase", case.id,
@@ -176,8 +190,10 @@ async def create_ptp(
         state="ACTIVE"
     )
     db.add(ptp)
-    case.state = "PTP_ACTIVE"
-    case.version += 1
+    await transition_case_state(
+        db, case, "PTP_ACTIVE", actor_id=current_user.id,
+        reason="PTP_CREATED", source="FIELD"
+    )
 
     await log_audit_event(
         db, current_user.tenant_id, current_user.id, "PTP_CREATED", "RecoveryCase", case.id,

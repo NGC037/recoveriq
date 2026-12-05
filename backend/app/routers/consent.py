@@ -29,6 +29,11 @@ class NudgeDispatchRequest(BaseModel):
     template_code: Literal["EMI_REMINDER", "PTP_CONFIRMATION"] = "EMI_REMINDER"
     override_local_hour: int | None = Field(default=None, ge=0, le=23)
 
+class DeliveryStatusCallback(BaseModel):
+    provider_message_id: str
+    status: Literal["DELIVERED", "FAILED", "RETRYING"]
+    error_reason: str | None = None
+
 @router.post("/consent")
 async def update_consent(
     body: ConsentUpdateRequest,
@@ -160,3 +165,14 @@ async def send_compliant_nudge(
         "provider_message_id": delivery["provider_message_id"],
         "background_job_id": job_id,
     }
+
+@router.post("/webhooks/messaging/status")
+async def messaging_delivery_status_webhook(
+    body: DeliveryStatusCallback,
+    db: AsyncSession = Depends(get_db)
+):
+    from app.workers.tasks import reconcile_delivery_receipt
+    result = await reconcile_delivery_receipt(db, body.model_dump())
+    if not result.get("updated"):
+        raise HTTPException(status_code=404, detail="Communication log entry not found for provider_message_id")
+    return result

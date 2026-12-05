@@ -9,6 +9,7 @@ from app.models.loan import Borrower, LoanAccount
 from app.models.case import RecoveryCase, RiskAssessment, AgentAssignment
 from app.services.allocator import recommend_and_rank_agents
 from app.services.audit_logger import log_audit_event
+from app.services.state_machine import transition_case_state
 
 router = APIRouter(prefix="/cases", tags=["Cases & Allocation"])
 
@@ -156,8 +157,14 @@ async def reassign_case(
 
     prev_agent = case.assigned_agent_id
     case.assigned_agent_id = agent.id
-    case.state = "ASSIGNED"
-    case.version += 1
+    version_before = case.version
+    if case.state in {"NEW", "SCORED", "ALLOCATED"}:
+        await transition_case_state(
+            db, case, "FIELD_ASSIGNED", actor_id=current_user.id,
+            reason=f"ASSIGNED_TO_AGENT:{agent.id}", source="ALLOCATION"
+        )
+    if case.version == version_before:
+        case.version += 1
 
     db.add(AgentAssignment(
         tenant_id=current_user.tenant_id,

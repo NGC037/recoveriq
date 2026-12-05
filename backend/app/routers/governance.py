@@ -44,6 +44,10 @@ class GrievanceResolveRequest(BaseModel):
     action: Literal["ESCALATE", "RESOLVE"]
     resolution_notes: str = Field(min_length=5, max_length=2000)
 
+class GrievanceReleaseRequest(BaseModel):
+    resume_state: Literal["IN_PROGRESS", "FIELD_ASSIGNED"] = "IN_PROGRESS"
+    release_notes: str = Field(min_length=5, max_length=2000)
+
 @router.post("/governance/agencies")
 async def register_recovery_agency(
     body: AgencyCreateRequest,
@@ -239,3 +243,67 @@ async def verify_audit_ledger_integrity(
     db: AsyncSession = Depends(get_db)
 ):
     return await verify_tenant_audit_chain(db, current_user.tenant_id)
+
+@router.post("/grievances/{ticket_id}/release")
+async def release_grievance_human_hold(
+    ticket_id: str,
+    body: GrievanceReleaseRequest,
+    current_user: User = Depends(require_roles(["L2_MANAGER", "L1_MANAGER", "ADMIN"])),
+    db: AsyncSession = Depends(get_db)
+):
+    ticket = (
+        await db.execute(
+            select(GrievanceTicket)
+            .where(GrievanceTicket.id == ticket_id, GrievanceTicket.tenant_id == current_user.tenant_id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Grievance ticket not found.")
+
+    if ticket.status != "RESOLVED":
+        raise HTTPException(
+            status_code=400,
+            detail="Grievance ticket must be RESOLVED before releasing the HUMAN_REVIEW hold."
+        )
+
+    case, _, _ = await authorize_case_access(db, ticket.case_id, current_user, require_write=True, lock_row=True)
+
+    # Ensure no other unresolved grievances remain open on this case
+    unresolved_count = (
+        await db.execute(
+            select(GrievanceTicket.id).where(
+                GrievanceTicket.tenant_id == current_user.tenant_id,
+                GrievanceTicket.case_id == case.id,
+                GrievanceTicket.status != "RESOLVED",
+            )
+        )
+    ).scalars().all()
+    if unresolved_count:
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot release hold while other open grievances remain on this case."
+        )
+
+    if case.state == "HUMAN_REVIEW":
+        await transition_case_state(
+            db, case, body.resume_state, actor_id=current_user.id,
+            reason=f"GRIEVANCE_HOLD_RELEASED:{ticket.id}", source="GOVERNANCE"
+        )
+        case.recommended_channel = "FIELD_WORK_QUEUE" if body.resume_state == "FIELD_ASSIGNED" else "HYBRID_NUDGE_AND_CALL"
+
+    ticket.hold_released_by = current_user.id
+    ticket.hold_released_at = datetime.now(timezone.utc)
+    ticket.release_notes = body.release_notes
+
+    await log_audit_event(
+        db, current_user.tenant_id, current_user.id, "GRIEVANCE_HOLD_RELEASED", "GrievanceTicket", ticket.id,
+        {"case_id": case.id, "resumed_state": case.state, "release_notes": body.release_notes}
+    )
+    await db.commit()
+    return {
+        "ticket_id": ticket.id,
+        "case_id": case.id,
+        "case_state": case.state,
+        "hold_released_by": current_user.id,
+    }
