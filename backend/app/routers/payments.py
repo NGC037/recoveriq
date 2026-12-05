@@ -1,31 +1,41 @@
-import json
-import os
 import uuid
+import json
 from decimal import Decimal
-from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, Request, Header, status
-from fastapi.responses import FileResponse
+from datetime import datetime, timedelta, timezone
+from typing import Literal
+from fastapi import APIRouter, Depends, HTTPException, Request, Header
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.core.permissions import authorize_case_access
-from app.integrations.razorpay import razorpay_gateway
 from app.models.tenant import User
-from app.models.loan import LoanAccount, Borrower
 from app.models.case import RecoveryCase
-from app.models.field import PromiseToPay
+from app.models.loan import LoanAccount
 from app.models.finance import Payment
-from app.schemas.payment import PaymentIntentRequest, SpotCashConfirmRequest
+from app.integrations.razorpay import razorpay_gateway
 from app.services.payment_svc import (
-    generate_spot_cash_otp,
-    verify_spot_cash_otp,
-    generate_qr_signed_receipt
+    generate_cryptographic_otp,
+    hash_otp,
+    verify_otp_hash,
+    generate_receipt_hash,
 )
+from app.services.state_machine import transition_case_state
 from app.services.audit_logger import log_audit_event
 
 router = APIRouter(tags=["Payments & Reconciliation"])
+
+class PaymentIntentRequest(BaseModel):
+    case_id: str
+    amount: Decimal = Field(gt=Decimal("0.00"), max_digits=14, decimal_places=2)
+    mode: Literal["UPI", "RAZORPAY_LINK", "SPOT_CASH_OTP"]
+
+class SpotCashConfirmRequest(BaseModel):
+    payment_id: str
+    otp: str = Field(min_length=6, max_length=6)
 
 @router.post("/payments/intents")
 async def create_payment_intent(
@@ -33,46 +43,51 @@ async def create_payment_intent(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    case, loan, borrower = await authorize_case_access(
-        db, body.case_id, current_user, require_write=True, lock_row=True
-    )
+    case, loan, _ = await authorize_case_access(db, body.case_id, current_user, require_write=True, lock_row=True)
 
-    if body.amount > loan.overdue_amount:
+    current_overdue = Decimal(str(loan.overdue_amount)).quantize(Decimal("0.01"))
+    if body.amount > current_overdue:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Payment amount ({body.amount}) exceeds current overdue balance ({loan.overdue_amount})."
+            status_code=400,
+            detail=f"Payment amount ({body.amount}) exceeds current overdue balance ({current_overdue})."
         )
 
-    idem_key = f"idem_{uuid.uuid4().hex}"
+    otp_code = None
+    otp_digest = None
+    otp_expiry = None
+    gateway_ref = f"cash_{uuid.uuid4().hex[:14]}"
+    checkout_url = None
 
-    if body.mode == "RAZORPAY_LINK":
+    if body.mode in {"UPI", "RAZORPAY_LINK"}:
+        amount_paise = int((body.amount * 100).to_integral_value())
         rzp_order = razorpay_gateway.create_order(
-            amount_inr=body.amount,
-            receipt_ref=f"{loan.lender_loan_ref}-{uuid.uuid4().hex[:6]}",
-            notes={"case_id": case.id, "tenant_id": current_user.tenant_id}
+            amount_paise=amount_paise,
+            receipt=f"rcpt_{case.id[:12]}_{uuid.uuid4().hex[:6]}",
+            notes={"tenant_id": current_user.tenant_id, "case_id": case.id},
         )
         gateway_ref = rzp_order["id"]
-        otp_plain, otp_hash, otp_expires = None, None, None
-    else:
-        gateway_ref = f"cash_{uuid.uuid4().hex[:16]}"
-        otp_plain, otp_hash, otp_expires = generate_spot_cash_otp()
+        checkout_url = f"https://rzp.io/i/{gateway_ref}"
+    elif body.mode == "SPOT_CASH_OTP":
+        otp_code = generate_cryptographic_otp()
+        otp_digest = hash_otp(otp_code)
+        otp_expiry = datetime.now(timezone.utc) + timedelta(seconds=settings.OTP_EXPIRY_SECONDS)
 
     payment = Payment(
         tenant_id=current_user.tenant_id,
         case_id=case.id,
-        gateway_ref=gateway_ref,
-        idempotency_key=idem_key,
-        payment_mode=body.mode,
         amount=body.amount,
-        status="PENDING",
-        spot_otp_hash=otp_hash,
-        spot_otp_expires_at=otp_expires,
-        spot_otp_attempts=0
+        currency="INR",
+        mode=body.mode,
+        status="INTENT_CREATED",
+        gateway_ref=gateway_ref,
+        otp_hash=otp_digest,
+        otp_expires_at=otp_expiry,
     )
     db.add(payment)
     await db.flush()
-    case.state = "PAYMENT_PENDING"
-    case.version += 1
+    await transition_case_state(
+        db, case, "PAYMENT_PENDING", actor_id=current_user.id, reason=f"PAYMENT_INTENT:{body.mode}", source="PAYMENTS"
+    )
 
     await log_audit_event(
         db, current_user.tenant_id, current_user.id, "PAYMENT_INTENT_CREATED", "Payment", payment.id,
@@ -83,18 +98,15 @@ async def create_payment_intent(
     resp = {
         "payment_id": payment.id,
         "gateway_ref": gateway_ref,
-        "razorpay_key_id": settings.RAZORPAY_KEY_ID if body.mode == "RAZORPAY_LINK" else None,
-        "amount": str(body.amount),
-        "currency": "INR",
-        "status": "PENDING",
+        "checkout_url": checkout_url,
+        "status": payment.status,
     }
-    if otp_plain and settings.APP_ENV != "production":
-        resp["sandbox_borrower_otp"] = otp_plain
-        resp["otp_expires_at"] = otp_expires.isoformat()
+    if settings.APP_ENV != "production" and otp_code is not None:
+        resp["sandbox_borrower_otp"] = otp_code
     return resp
 
 @router.post("/payments/spot-cash/confirm")
-async def confirm_spot_cash(
+async def confirm_spot_cash_otp(
     body: SpotCashConfirmRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
@@ -105,183 +117,223 @@ async def confirm_spot_cash(
         .with_for_update()
     )
     payment = (await db.execute(stmt)).scalar_one_or_none()
-    if not payment or payment.payment_mode != "SPOT_CASH_OTP":
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Spot-cash payment not found.")
+    if not payment or payment.mode != "SPOT_CASH_OTP":
+        raise HTTPException(status_code=404, detail="Spot-cash payment intent not found")
 
-    await authorize_case_access(db, payment.case_id, current_user, require_write=True)
+    case, loan, _ = await authorize_case_access(db, payment.case_id, current_user, require_write=True, lock_row=True)
 
-    if payment.status == "VERIFIED":
-        return {"status": "already_verified", "payment_id": payment.id}
+    if payment.status == "SETTLED":
+        return {
+            "status": "ALREADY_SETTLED",
+            "payment_id": payment.id,
+            "receipt_hash": payment.receipt_hash,
+            "remaining_overdue": str(loan.overdue_amount),
+        }
 
-    if payment.status == "FAILED":
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="OTP locked due to max failed attempts.")
+    if payment.status == "OTP_LOCKED":
+        raise HTTPException(status_code=400, detail="Spot-cash OTP locked due to too many failed attempts.")
 
     now = datetime.now(timezone.utc)
-    otp_expires_at = payment.spot_otp_expires_at
-    if otp_expires_at and otp_expires_at.tzinfo is None:
-        otp_expires_at = otp_expires_at.replace(tzinfo=timezone.utc)
-    if not otp_expires_at or now > otp_expires_at:
-        payment.status = "FAILED"
-        await log_audit_event(
-            db, payment.tenant_id, current_user.id, "SPOT_CASH_OTP_EXPIRED", "Payment", payment.id, {}
+    expires_at = payment.otp_expires_at
+    if expires_at and expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+
+    if not expires_at or now > expires_at:
+        payment.status = "OTP_EXPIRED"
+        await db.commit()
+        raise HTTPException(status_code=400, detail="Borrower OTP has expired. Generate a new payment intent.")
+
+    if payment.otp_attempts >= settings.OTP_MAX_ATTEMPTS:
+        payment.status = "OTP_LOCKED"
+        await db.commit()
+        raise HTTPException(status_code=400, detail="Maximum OTP attempts exceeded. Payment intent locked.")
+
+    if not payment.otp_hash or not verify_otp_hash(body.otp, payment.otp_hash):
+        payment.otp_attempts += 1
+        if payment.otp_attempts >= settings.OTP_MAX_ATTEMPTS:
+            payment.status = "OTP_LOCKED"
+        await db.commit()
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid borrower OTP ({settings.OTP_MAX_ATTEMPTS - payment.otp_attempts} attempts remaining)."
         )
-        await db.commit()
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Borrower OTP has expired. Initiate a new receipt.")
 
-    if payment.spot_otp_attempts >= settings.OTP_MAX_ATTEMPTS:
-        payment.status = "FAILED"
-        await db.commit()
-        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Maximum OTP verification attempts exceeded.")
+    payment.status = "SETTLED"
+    payment.otp_hash = None  # Single-use consumption
+    payment.settled_at = now
+    payment.receipt_hash = generate_receipt_hash(payment.id, case.id, payment.amount, payment.gateway_ref)
 
-    if not payment.spot_otp_hash or not verify_spot_cash_otp(body.otp, payment.spot_otp_hash):
-        payment.spot_otp_attempts += 1
-        if payment.spot_otp_attempts >= settings.OTP_MAX_ATTEMPTS:
-            payment.status = "FAILED"
-        await log_audit_event(
-            db, payment.tenant_id, current_user.id, "SPOT_CASH_OTP_FAILED", "Payment", payment.id,
-            {"attempts": payment.spot_otp_attempts}
+    current_overdue = Decimal(str(loan.overdue_amount)).quantize(Decimal("0.01"))
+    new_overdue = max(Decimal("0.00"), current_overdue - Decimal(str(payment.amount)).quantize(Decimal("0.01")))
+    loan.overdue_amount = new_overdue
+    if new_overdue == Decimal("0.00"):
+        loan.dpd = 0
+        await transition_case_state(
+            db, case, "RESOLVED", actor_id=current_user.id, reason="SPOT_CASH_FULL_SETTLEMENT", source="PAYMENTS"
         )
-        await db.commit()
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid borrower confirmation OTP.")
+    else:
+        await transition_case_state(
+            db, case, "PARTIAL_PAID", actor_id=current_user.id, reason="SPOT_CASH_PARTIAL_SETTLEMENT", source="PAYMENTS"
+        )
 
-    # Clear OTP hash after one-time consumption
-    payment.spot_otp_hash = None
-    return await _settle_verified_payment(db, payment, current_user.id, gateway_event_id=f"otp_{payment.id}")
+    await log_audit_event(
+        db, current_user.tenant_id, current_user.id, "SPOT_CASH_SETTLED", "Payment", payment.id,
+        {"amount": str(payment.amount), "remaining_overdue": str(new_overdue), "receipt_hash": payment.receipt_hash}
+    )
+    await db.commit()
+    return {
+        "status": "SETTLED",
+        "receipt_hash": payment.receipt_hash,
+        "remaining_overdue": str(new_overdue),
+        "case_state": case.state,
+    }
 
 @router.post("/webhooks/payment")
-async def razorpay_webhook(
+async def payment_gateway_webhook(
     request: Request,
-    x_razorpay_signature: str | None = Header(default=None),
-    x_razorpay_event_id: str | None = Header(default=None),
+    x_razorpay_signature: str | None = Header(default=None, alias="X-Razorpay-Signature"),
+    x_razorpay_event_id: str | None = Header(default=None, alias="X-Razorpay-Event-Id"),
     db: AsyncSession = Depends(get_db)
 ):
     raw_body = await request.body()
 
-    # Fail closed: reject missing or invalid signature unconditionally
+    if not x_razorpay_signature:
+        raise HTTPException(status_code=401, detail="Missing X-Razorpay-Signature header")
+
     if not razorpay_gateway.verify_webhook_signature(raw_body, x_razorpay_signature):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing or invalid Razorpay webhook signature."
-        )
+        raise HTTPException(status_code=401, detail="Invalid Razorpay webhook HMAC signature")
 
     try:
         payload = json.loads(raw_body.decode("utf-8"))
-    except json.JSONDecodeError:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Malformed webhook JSON payload.")
+    except Exception:
+        raise HTTPException(status_code=400, detail="Malformed webhook JSON payload")
+
+    if not isinstance(payload, dict) or "event" not in payload:
+        raise HTTPException(status_code=400, detail="Incomplete webhook envelope")
 
     event_type = payload.get("event")
     if event_type != "payment.captured":
-        return {"status": "ignored_event_type", "event": event_type}
+        return {"status": "ignored_event", "event": event_type}
 
-    entity = payload.get("payload", {}).get("payment", {}).get("entity", {})
-    order_id = entity.get("order_id")
-    rzp_payment_id = entity.get("id")
-    captured_amount_paise = entity.get("amount")
-    captured_status = entity.get("status")
+    payment_entity = payload.get("payload", {}).get("payment", {}).get("entity")
+    if not isinstance(payment_entity, dict):
+        raise HTTPException(status_code=400, detail="Missing payment entity in webhook payload")
 
-    if not order_id or captured_status != "captured":
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid captured payment payload.")
+    order_id = payment_entity.get("order_id")
+    rzp_payment_id = payment_entity.get("id")
+    captured_status = payment_entity.get("status")
+    currency = payment_entity.get("currency", "INR")
+    amount_paise = payment_entity.get("amount")
 
-    event_dedupe_id = x_razorpay_event_id or rzp_payment_id or order_id
+    if not order_id or not rzp_payment_id or amount_paise is None:
+        raise HTTPException(status_code=400, detail="Missing order_id, payment id, or amount in webhook entity")
 
-    # Deduplicate by gateway_event_id before locking
-    dup_event = (await db.execute(
-        select(Payment).where(Payment.gateway_event_id == event_dedupe_id)
-    )).scalar_one_or_none()
-    if dup_event:
-        return {"status": "idempotent_duplicate_ignored", "payment_id": dup_event.id}
+    if captured_status != "captured":
+        raise HTTPException(status_code=400, detail=f"Unexpected payment status: {captured_status}")
 
-    # Lock the payment row to serialize concurrent webhook deliveries
-    payment = (await db.execute(
-        select(Payment).where(Payment.gateway_ref == order_id).with_for_update()
-    )).scalar_one_or_none()
+    if currency != "INR":
+        raise HTTPException(status_code=400, detail=f"Unsupported payment currency: {currency}")
+
+    # Preferred idempotency key: X-Razorpay-Event-Id header, fallback to payment entity ID
+    effective_event_id = x_razorpay_event_id or f"pay_evt_{rzp_payment_id}"
+
+    # Check if this gateway event ID or payment ID was already settled
+    dup_stmt = select(Payment).where(
+        (Payment.gateway_event_id == effective_event_id) | (Payment.gateway_payment_id == rzp_payment_id)
+    )
+    already_processed = (await db.execute(dup_stmt)).scalar_one_or_none()
+    if already_processed:
+        return {"status": "idempotent_duplicate_ignored", "payment_id": already_processed.id}
+
+    stmt = select(Payment).where(Payment.gateway_ref == order_id).with_for_update()
+    payment = (await db.execute(stmt)).scalar_one_or_none()
     if not payment:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Matching payment intent not found.")
+        raise HTTPException(status_code=404, detail="Unknown gateway order reference")
 
-    if payment.status == "VERIFIED":
+    if payment.status == "SETTLED":
         return {"status": "idempotent_duplicate_ignored", "payment_id": payment.id}
 
-    # Verify exact amount in paise matches stored Decimal amount
-    expected_paise = int((payment.amount * Decimal("100")).to_integral_value())
-    if captured_amount_paise is not None and int(captured_amount_paise) != expected_paise:
-        await log_audit_event(
-            db, payment.tenant_id, "RAZORPAY_WEBHOOK", "PAYMENT_AMOUNT_MISMATCH", "Payment", payment.id,
-            {"expected_paise": expected_paise, "received_paise": captured_amount_paise}
+    expected_paise = int((Decimal(str(payment.amount)) * 100).to_integral_value())
+    if int(amount_paise) != expected_paise:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Webhook amount mismatch: expected {expected_paise} paise, received {amount_paise} paise"
         )
-        await db.commit()
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Captured amount does not match order amount.")
 
-    return await _settle_verified_payment(db, payment, "RAZORPAY_WEBHOOK", gateway_event_id=event_dedupe_id)
-
-async def _settle_verified_payment(
-    db: AsyncSession,
-    payment: Payment,
-    actor_id: str,
-    gateway_event_id: str
-) -> dict:
-    row = (await db.execute(
-        select(RecoveryCase, LoanAccount, Borrower)
-        .join(LoanAccount, RecoveryCase.loan_id == LoanAccount.id)
-        .join(Borrower, LoanAccount.borrower_id == Borrower.id)
-        .where(RecoveryCase.id == payment.case_id)
-        .with_for_update()
-    )).first()
-    case, loan, borrower = row
+    case = (
+        await db.execute(select(RecoveryCase).where(RecoveryCase.id == payment.case_id).with_for_update())
+    ).scalar_one()
+    loan = (
+        await db.execute(select(LoanAccount).where(LoanAccount.id == case.loan_id).with_for_update())
+    ).scalar_one()
 
     now = datetime.now(timezone.utc)
-    payment.status = "VERIFIED"
-    payment.verified_at = now
-    payment.gateway_event_id = gateway_event_id
+    payment.status = "SETTLED"
+    payment.gateway_event_id = effective_event_id
+    payment.gateway_payment_id = rzp_payment_id
+    payment.settled_at = now
+    payment.receipt_hash = generate_receipt_hash(payment.id, case.id, payment.amount, order_id)
 
-    # Exact Decimal deduction
-    new_overdue = (Decimal(str(loan.overdue_amount)) - Decimal(str(payment.amount))).quantize(Decimal("0.01"))
-    loan.overdue_amount = max(Decimal("0.00"), new_overdue)
-    case.state = "RESOLVED" if loan.overdue_amount == Decimal("0.00") else "PARTIAL_PAID"
-    case.version += 1
+    current_overdue = Decimal(str(loan.overdue_amount)).quantize(Decimal("0.01"))
+    new_overdue = max(Decimal("0.00"), current_overdue - Decimal(str(payment.amount)).quantize(Decimal("0.01")))
+    loan.overdue_amount = new_overdue
 
-    active_ptps = (await db.execute(
-        select(PromiseToPay).where(PromiseToPay.case_id == case.id, PromiseToPay.state == "ACTIVE").with_for_update()
-    )).scalars().all()
-    for ptp in active_ptps:
-        ptp.state = "FULFILLED"
-
-    _, qr_hash = generate_qr_signed_receipt(
-        payment.id, payment.gateway_ref, loan.lender_loan_ref, borrower.full_name, Decimal(str(payment.amount)), now
-    )
-    payment.receipt_qr_hash = qr_hash
+    if new_overdue == Decimal("0.00"):
+        loan.dpd = 0
+        await transition_case_state(
+            db, case, "RESOLVED", actor_id="RAZORPAY_WEBHOOK", reason="GATEWAY_FULL_SETTLEMENT", source="WEBHOOK"
+        )
+    else:
+        await transition_case_state(
+            db, case, "PARTIAL_PAID", actor_id="RAZORPAY_WEBHOOK", reason="GATEWAY_PARTIAL_SETTLEMENT", source="WEBHOOK"
+        )
 
     await log_audit_event(
-        db, payment.tenant_id, actor_id, "PAYMENT_VERIFIED_SETTLED", "Payment", payment.id,
+        db, payment.tenant_id, "RAZORPAY_WEBHOOK", "GATEWAY_PAYMENT_SETTLED", "Payment", payment.id,
         {
+            "gateway_order_id": order_id,
+            "gateway_payment_id": rzp_payment_id,
+            "gateway_event_id": effective_event_id,
             "amount": str(payment.amount),
-            "remaining_overdue": str(loan.overdue_amount),
-            "case_state": case.state,
-            "gateway_event_id": gateway_event_id,
-            "qr_hash": qr_hash[:16]
+            "remaining_overdue": str(new_overdue),
+            "receipt_hash": payment.receipt_hash,
         }
     )
-    await db.commit()
+
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        return {"status": "idempotent_duplicate_ignored", "payment_id": payment.id}
+
     return {
-        "status": "verified",
+        "status": "SETTLED",
         "payment_id": payment.id,
+        "remaining_overdue": str(new_overdue),
         "case_state": case.state,
-        "remaining_overdue": str(loan.overdue_amount),
-        "receipt_url": f"/api/v1/payments/{payment.id}/receipt"
+        "receipt_hash": payment.receipt_hash,
     }
 
 @router.get("/payments/{payment_id}/receipt")
-async def download_receipt(
+async def get_payment_receipt(
     payment_id: str,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    payment = (await db.execute(
-        select(Payment).where(Payment.id == payment_id, Payment.tenant_id == current_user.tenant_id)
-    )).scalar_one_or_none()
-    if not payment:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Receipt not found.")
+    stmt = select(Payment).where(Payment.id == payment_id, Payment.tenant_id == current_user.tenant_id)
+    payment = (await db.execute(stmt)).scalar_one_or_none()
+    if not payment or payment.status != "SETTLED":
+        raise HTTPException(status_code=404, detail="Settled receipt not found")
 
-    pdf_path = f"receipts/{payment_id}.pdf"
-    if not os.path.exists(pdf_path):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Receipt PDF file missing.")
-    return FileResponse(pdf_path, media_type="application/pdf", filename=f"RecoverIQ_Receipt_{payment_id}.pdf")
+    await authorize_case_access(db, payment.case_id, current_user, require_write=False)
+
+    return {
+        "receipt_id": payment.id,
+        "case_id": payment.case_id,
+        "amount_inr": str(payment.amount),
+        "mode": payment.mode,
+        "gateway_ref": payment.gateway_ref,
+        "gateway_payment_id": payment.gateway_payment_id,
+        "settled_at": payment.settled_at.isoformat() if payment.settled_at else None,
+        "verification_sha256": payment.receipt_hash,
+    }

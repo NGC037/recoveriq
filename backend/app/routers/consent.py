@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, desc
 from app.core.database import get_db
 from app.core.security import get_current_user
-from app.core.permissions import authorize_case_access
+from app.core.permissions import authorize_case_access, authorize_borrower_access
 from app.models.tenant import User
 from app.models.consent import BorrowerConsent, CommunicationLog
 from app.services.consent_service import record_borrower_consent, verify_live_dispatch_policy
@@ -21,7 +21,7 @@ class ConsentUpdateRequest(BaseModel):
     channel: Literal["WHATSAPP", "SMS", "EMAIL", "VOICE"]
     status: Literal["GRANTED", "WITHDRAWN"]
     source: str = Field(default="FIELD_AGENT_CAPTURE", max_length=60)
-    evidence_ref: str | None = None
+    evidence_ref: str | None = Field(default=None, max_length=120)
 
 class NudgeDispatchRequest(BaseModel):
     case_id: str
@@ -35,10 +35,11 @@ async def update_consent(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    borrower = await authorize_borrower_access(db, body.borrower_id, current_user, require_write=True)
     entry = await record_borrower_consent(
         db=db,
         tenant_id=current_user.tenant_id,
-        borrower_id=body.borrower_id,
+        borrower_id=borrower.id,
         channel=body.channel,
         status=body.status,
         source=body.source,
@@ -60,10 +61,11 @@ async def get_consent_history(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    borrower = await authorize_borrower_access(db, borrower_id, current_user, require_write=False)
     rows = (
         await db.execute(
             select(BorrowerConsent)
-            .where(BorrowerConsent.tenant_id == current_user.tenant_id, BorrowerConsent.borrower_id == borrower_id)
+            .where(BorrowerConsent.tenant_id == current_user.tenant_id, BorrowerConsent.borrower_id == borrower.id)
             .order_by(desc(BorrowerConsent.created_at))
         )
     ).scalars().all()
@@ -74,6 +76,7 @@ async def get_consent_history(
             "status": r.status,
             "source": r.source,
             "policy_version": r.policy_version,
+            "evidence_ref": r.evidence_ref,
             "created_at": r.created_at.isoformat(),
         }
         for r in rows
@@ -132,7 +135,9 @@ async def send_compliant_nudge(
 
     recipient = borrower.email if body.channel == "EMAIL" else borrower.phone
     delivery = await dispatch_channel_message(body.channel, recipient or borrower.phone, msg_text)
-    job_id = await enqueue_background_task("LOG_DELIVERY_RECEIPT", {"case_id": case.id, "msg_id": delivery["provider_message_id"]})
+    job_id = await enqueue_background_task(
+        "LOG_DELIVERY_RECEIPT", {"case_id": case.id, "msg_id": delivery["provider_message_id"]}
+    )
 
     sent_log = CommunicationLog(
         tenant_id=current_user.tenant_id,
@@ -142,7 +147,7 @@ async def send_compliant_nudge(
         template_code=body.template_code,
         language=borrower.preferred_language,
         content_preview=msg_text,
-        status="SENT",
+        status=delivery["status"],
         provider_message_id=delivery["provider_message_id"],
         sent_by=current_user.id,
     )
@@ -150,7 +155,7 @@ async def send_compliant_nudge(
     await db.commit()
 
     return {
-        "status": "SENT",
+        "status": delivery["status"],
         "communication_id": sent_log.id,
         "provider_message_id": delivery["provider_message_id"],
         "background_job_id": job_id,

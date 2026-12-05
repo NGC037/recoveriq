@@ -15,6 +15,7 @@ class Borrower(Base):
     phone: Mapped[str] = mapped_column(String(20), nullable=False)
     email: Mapped[str | None] = mapped_column(String(150), nullable=True)
     pin_code: Mapped[str] = mapped_column(String(10), index=True, nullable=False)
+    branch_code: Mapped[str] = mapped_column(String(50), default="MUM-HQ", nullable=False)
     city: Mapped[str] = mapped_column(String(80), default="Mumbai")
     state: Mapped[str] = mapped_column(String(80), default="Maharashtra")
     preferred_language: Mapped[str] = mapped_column(String(10), default="hi")

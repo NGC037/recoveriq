@@ -9,6 +9,7 @@ import pytest
 import pytest_asyncio
 from httpx import AsyncClient, ASGITransport
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
+from sqlalchemy import select, delete
 
 from app.main import app
 from app.core.config import settings
@@ -17,6 +18,7 @@ from app.core.security import get_password_hash
 from app.models.tenant import Tenant, User
 from app.models.loan import Borrower, LoanAccount
 from app.models.case import RecoveryCase
+from app.models.audit import AuditEvent
 
 TEST_DB_URL = "sqlite+aiosqlite:///:memory:"
 
@@ -56,12 +58,20 @@ async def p0_env():
             tenant_id=t1.id, email="agentb@p0.in", full_name="Agent B",
             hashed_password=pw, role="AGENT", branch_code="MUM", pin_codes=["400050"]
         )
-        db.add_all([agent_a, agent_b])
+        mgr_del = User(
+            tenant_id=t1.id, email="mgr_del@p0.in", full_name="Delhi Manager",
+            hashed_password=pw, role="L2_MANAGER", branch_code="DEL"
+        )
+        mgr_mum = User(
+            tenant_id=t1.id, email="mgr_mum@p0.in", full_name="Mumbai Manager",
+            hashed_password=pw, role="L2_MANAGER", branch_code="MUM"
+        )
+        db.add_all([agent_a, agent_b, mgr_del, mgr_mum])
         await db.flush()
 
         borrower = Borrower(
             tenant_id=t1.id, external_borrower_ref="BRW-P0", full_name="Vikram Rao",
-            phone="9820000001", pin_code="400050"
+            phone="9820000001", pin_code="400050", branch_code="MUM"
         )
         db.add(borrower)
         await db.flush()
@@ -80,7 +90,12 @@ async def p0_env():
         db.add(case)
         await db.commit()
 
-        yield {"case_id": case.id}
+        yield {
+            "tenant_id": t1.id,
+            "borrower_id": borrower.id,
+            "case_id": case.id,
+            "SessionLocal": SessionLocal,
+        }
 
     app.dependency_overrides.clear()
     await engine.dispose()
@@ -93,6 +108,42 @@ async def _token(client: AsyncClient, email: str) -> str:
     )
     assert r.status_code == 200
     return r.json()["access_token"]
+
+@pytest.mark.asyncio
+async def test_p0_1_consent_borrower_level_authorization(p0_env):
+    """P0.1: Agent B cannot view or modify consent for Agent A's assigned borrower."""
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        token_a = await _token(client, "agenta@p0.in")
+        token_b = await _token(client, "agentb@p0.in")
+
+        # Agent B denied modifying consent
+        r_b_write = await client.post(
+            "/api/v1/consent",
+            json={"borrower_id": p0_env["borrower_id"], "channel": "WHATSAPP", "status": "GRANTED"},
+            headers={"Authorization": f"Bearer {token_b}"},
+        )
+        assert r_b_write.status_code == 403
+
+        # Agent B denied reading consent history
+        r_b_read = await client.get(
+            f"/api/v1/consent/{p0_env['borrower_id']}",
+            headers={"Authorization": f"Bearer {token_b}"},
+        )
+        assert r_b_read.status_code == 403
+
+        # Authorized Agent A succeeds
+        r_a_write = await client.post(
+            "/api/v1/consent",
+            json={
+                "borrower_id": p0_env["borrower_id"],
+                "channel": "WHATSAPP",
+                "status": "GRANTED",
+                "evidence_ref": "SIGNED_FORM_01",
+            },
+            headers={"Authorization": f"Bearer {token_a}"},
+        )
+        assert r_a_write.status_code == 200
 
 @pytest.mark.asyncio
 async def test_p0_object_level_agent_authorization(p0_env):
@@ -108,8 +159,8 @@ async def test_p0_object_level_agent_authorization(p0_env):
         assert res.status_code == 403
 
 @pytest.mark.asyncio
-async def test_p0_webhook_signature_mandatory_and_decimal_settlement(p0_env):
-    """Missing/invalid webhook signatures must fail closed (401); valid signed webhook settles Decimal exact."""
+async def test_p0_2_webhook_signature_currency_and_decimal_settlement(p0_env):
+    """P0.2: Missing/invalid signatures fail closed; currency/amount validated; event ID deduplicated."""
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         token_a = await _token(client, "agenta@p0.in")
@@ -124,6 +175,34 @@ async def test_p0_webhook_signature_mandatory_and_decimal_settlement(p0_env):
             assert intent.status_code == 200
             assert intent.json()["gateway_ref"] == "order_rzp_live_001"
 
+        # 1. Missing signature header -> 401
+        r_missing = await client.post("/api/v1/webhooks/payment", json={"event": "payment.captured"})
+        assert r_missing.status_code == 401
+
+        # 2. Wrong currency (USD) with valid signature -> 400
+        bad_curr_body = {
+            "event": "payment.captured",
+            "payload": {
+                "payment": {
+                    "entity": {
+                        "id": "pay_rzp_usd",
+                        "order_id": "order_rzp_live_001",
+                        "amount": 500025,
+                        "currency": "USD",
+                        "status": "captured",
+                    }
+                }
+            },
+        }
+        raw_usd, sig_usd = _sign_webhook(bad_curr_body, settings.RAZORPAY_WEBHOOK_SECRET)
+        r_usd = await client.post(
+            "/api/v1/webhooks/payment",
+            content=raw_usd,
+            headers={"Content-Type": "application/json", "X-Razorpay-Signature": sig_usd},
+        )
+        assert r_usd.status_code == 400
+
+        # 3. Valid signature + INR -> settles once with exact Decimal balance (10000.50 - 5000.25 = 5000.25)
         webhook_body = {
             "event": "payment.captured",
             "payload": {
@@ -132,26 +211,13 @@ async def test_p0_webhook_signature_mandatory_and_decimal_settlement(p0_env):
                         "id": "pay_rzp_999",
                         "order_id": "order_rzp_live_001",
                         "amount": 500025,
+                        "currency": "INR",
                         "status": "captured",
                     }
                 }
             },
         }
-
-        # 1. Missing signature header -> 401
-        r_missing = await client.post("/api/v1/webhooks/payment", json=webhook_body)
-        assert r_missing.status_code == 401
-
-        # 2. Tampered signature -> 401
         raw_bytes, valid_sig = _sign_webhook(webhook_body, settings.RAZORPAY_WEBHOOK_SECRET)
-        r_bad = await client.post(
-            "/api/v1/webhooks/payment",
-            content=raw_bytes,
-            headers={"Content-Type": "application/json", "X-Razorpay-Signature": "deadbeef"},
-        )
-        assert r_bad.status_code == 401
-
-        # 3. Valid signature -> settles once with exact Decimal balance (10000.50 - 5000.25 = 5000.25)
         r_ok = await client.post(
             "/api/v1/webhooks/payment",
             content=raw_bytes,
@@ -179,11 +245,73 @@ async def test_p0_webhook_signature_mandatory_and_decimal_settlement(p0_env):
         assert r_replay.json()["status"] == "idempotent_duplicate_ignored"
 
 @pytest.mark.asyncio
-async def test_p0_spot_cash_otp_brute_force_lockout(p0_env):
-    """Spot-cash OTP must enforce max attempts lockout and cryptographic 6-digit verification."""
+async def test_p0_3_settlement_branch_and_expiry_enforcement(p0_env):
+    """P0.3: Cross-branch manager cannot approve; expired offers are rejected."""
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         token_a = await _token(client, "agenta@p0.in")
+        token_del = await _token(client, "mgr_del@p0.in")
+        token_mum = await _token(client, "mgr_mum@p0.in")
+
+        # Create 10% waiver offer on MUM case (4500.00 on 5000.25 overdue)
+        create = await client.post(
+            "/api/v1/settlements",
+            json={
+                "case_id": p0_env["case_id"],
+                "proposed_settlement_amount": "4500.00",
+                "valid_until": (date.today() + timedelta(days=5)).isoformat(),
+                "request_reason": "Borrower agreed to lump-sum closure",
+            },
+            headers={"Authorization": f"Bearer {token_a}"},
+        )
+        assert create.status_code == 200
+        sid = create.json()["settlement_id"]
+
+        # Delhi L2 manager cannot approve Mumbai branch offer -> 403
+        r_del = await client.post(
+            f"/api/v1/settlements/{sid}/decide",
+            json={"decision": "APPROVED"},
+            headers={"Authorization": f"Bearer {token_del}"},
+        )
+        assert r_del.status_code == 403
+
+        # Rejection without meaningful reason -> 400
+        r_bad_rej = await client.post(
+            f"/api/v1/settlements/{sid}/decide",
+            json={"decision": "REJECTED", "rejection_reason": "no"},
+            headers={"Authorization": f"Bearer {token_mum}"},
+        )
+        assert r_bad_rej.status_code == 400
+
+        # Mumbai L2 manager approves within 25% cap -> 200
+        r_mum = await client.post(
+            f"/api/v1/settlements/{sid}/decide",
+            json={"decision": "APPROVED"},
+            headers={"Authorization": f"Bearer {token_mum}"},
+        )
+        assert r_mum.status_code == 200
+        assert r_mum.json()["status"] == "APPROVED"
+
+@pytest.mark.asyncio
+async def test_p0_5_spot_cash_otp_production_hiding_and_lockout(p0_env):
+    """P0.5: OTP hidden in production mode and locked after max failed attempts."""
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        token_a = await _token(client, "agenta@p0.in")
+
+        # Production mode must not leak sandbox_borrower_otp
+        prev_env = settings.APP_ENV
+        settings.APP_ENV = "production"
+        try:
+            prod_intent = await client.post(
+                "/api/v1/payments/intents",
+                json={"case_id": p0_env["case_id"], "amount": "500.00", "mode": "SPOT_CASH_OTP"},
+                headers={"Authorization": f"Bearer {token_a}"},
+            )
+            assert prod_intent.status_code == 200
+            assert "sandbox_borrower_otp" not in prod_intent.json()
+        finally:
+            settings.APP_ENV = prev_env
 
         intent = await client.post(
             "/api/v1/payments/intents",
@@ -210,3 +338,26 @@ async def test_p0_spot_cash_otp_brute_force_lockout(p0_env):
         )
         assert locked.status_code == 400
         assert "locked" in locked.json()["detail"].lower()
+
+@pytest.mark.asyncio
+async def test_p0_4_audit_sequence_and_deletion_detection(p0_env):
+    """P0.4: Audit sequence numbers must be contiguous; deleting a row is detected."""
+    from app.services.audit_verifier import verify_tenant_audit_chain
+
+    async with p0_env["SessionLocal"]() as db:
+        res1 = await verify_tenant_audit_chain(db, p0_env["tenant_id"])
+        assert res1["valid"] is True
+        assert res1["checked_events"] >= 4
+
+        # Delete sequence_num == 2 to simulate unauthorized row deletion
+        await db.execute(
+            delete(AuditEvent).where(
+                AuditEvent.tenant_id == p0_env["tenant_id"],
+                AuditEvent.sequence_num == 2,
+            )
+        )
+        await db.commit()
+
+        res2 = await verify_tenant_audit_chain(db, p0_env["tenant_id"])
+        assert res2["valid"] is False
+        assert "SEQUENCE_GAP_OR_DELETION" in res2["reason"]

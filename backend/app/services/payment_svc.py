@@ -21,6 +21,30 @@ def generate_spot_cash_otp() -> tuple[str, str, datetime]:
     return otp, otp_hash, expires_at
 
 
+def generate_cryptographic_otp() -> str:
+    otp, _, _ = generate_spot_cash_otp()
+    return otp
+
+
+def hash_otp(plain_otp: str) -> str:
+    salted = f"{settings.SECRET_KEY}:{plain_otp.strip()}".encode("utf-8")
+    return hashlib.sha256(salted).hexdigest()
+
+
+def verify_otp_hash(plain_otp: str, stored_hash: str) -> bool:
+    return verify_spot_cash_otp(plain_otp, stored_hash)
+
+
+def generate_receipt_hash(
+    payment_id: str,
+    case_id: str,
+    amount: Decimal,
+    gateway_ref: str,
+) -> str:
+    payload = f"{payment_id}|{case_id}|{amount:.2f}|{gateway_ref}|{settings.SECRET_KEY}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def verify_razorpay_signature(raw_body: bytes, received_signature: str) -> bool:
     if not settings.RAZORPAY_WEBHOOK_SECRET:
         return False

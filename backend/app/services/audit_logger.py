@@ -1,10 +1,9 @@
 import hashlib
 import json
-from decimal import Decimal
-from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, desc
 from app.models.audit import AuditEvent
+from app.models.tenant import Tenant
 
 GENESIS_HASH = "0" * 64
 
@@ -15,44 +14,47 @@ async def log_audit_event(
     action: str,
     entity_type: str,
     entity_id: str,
-    payload: dict | None = None
+    payload: dict
 ) -> AuditEvent:
-    # Fetch the latest audit event hash for this tenant to build the cryptographic chain
+    # Serialize audit writes per tenant via row lock on Tenant (enforced in PostgreSQL)
+    await db.execute(select(Tenant.id).where(Tenant.id == tenant_id).with_for_update())
+
     stmt = (
-        select(AuditEvent.curr_hash)
+        select(AuditEvent)
         .where(AuditEvent.tenant_id == tenant_id)
-        .order_by(desc(AuditEvent.created_at))
+        .order_by(desc(AuditEvent.sequence_num))
         .limit(1)
     )
-    result = await db.execute(stmt)
-    prev_hash = result.scalar_one_or_none() or GENESIS_HASH
+    last_event = (await db.execute(stmt)).scalar_one_or_none()
+    prev_hash = last_event.curr_hash if last_event else GENESIS_HASH
+    next_seq = (last_event.sequence_num + 1) if last_event else 1
 
-    now = datetime.now(timezone.utc)
-
-    def serialize_value(value):
-        if isinstance(value, Decimal):
-            return str(value)
-        if isinstance(value, dict):
-            return {key: serialize_value(item) for key, item in value.items()}
-        if isinstance(value, (list, tuple)):
-            return [serialize_value(item) for item in value]
-        return value
-
-    clean_payload = serialize_value(payload or {})
-    canonical_timestamp = now.replace(tzinfo=None).isoformat()
-    canonical_str = f"{prev_hash}|{tenant_id}|{actor_id}|{action}|{entity_type}|{entity_id}|{json.dumps(clean_payload, sort_keys=True)}|{canonical_timestamp}"
-    curr_hash = hashlib.sha256(canonical_str.encode("utf-8")).hexdigest()
+    canonical = json.dumps(
+        {
+            "sequence_num": next_seq,
+            "prev_hash": prev_hash,
+            "tenant_id": tenant_id,
+            "actor_id": actor_id,
+            "action": action,
+            "entity_type": entity_type,
+            "entity_id": entity_id,
+            "payload": payload,
+        },
+        sort_keys=True,
+        default=str,
+    )
+    curr_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     event = AuditEvent(
         tenant_id=tenant_id,
+        sequence_num=next_seq,
         actor_id=actor_id,
         action=action,
         entity_type=entity_type,
         entity_id=entity_id,
-        payload=clean_payload,
+        payload=payload,
         prev_hash=prev_hash,
         curr_hash=curr_hash,
-        created_at=now
     )
     db.add(event)
     await db.flush()
