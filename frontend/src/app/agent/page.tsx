@@ -4,7 +4,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import api from "@/lib/api";
 import { useAuthStore } from "@/store/authStore";
-import { offlineDb, CachedCase } from "@/lib/offlineDb";
+import {
+  enforceOfflineCacheIsolation,
+  offlineDb,
+  CachedCase,
+} from "@/lib/offlineDb";
 import { captureDeviceLocation, GpsReading } from "@/lib/geolocation";
 import {
   MapPin,
@@ -53,6 +57,7 @@ function generateUuid(): string {
 export default function AgentPwaPage() {
   const router = useRouter();
   const { user, hydrate, logout } = useAuthStore();
+  const userId = user?.id;
 
   const [cases, setCases] = useState<CachedCase[]>([]);
   const [selectedCase, setSelectedCase] = useState<CachedCase | null>(null);
@@ -61,6 +66,7 @@ export default function AgentPwaPage() {
   );
   const [simulateOffline, setSimulateOffline] = useState<boolean>(false);
   const [pendingCount, setPendingCount] = useState<number>(0);
+  const [conflictCount, setConflictCount] = useState<number>(0);
   const [syncMessage, setSyncMessage] = useState<string>("");
   const [loading, setLoading] = useState<boolean>(true);
 
@@ -97,32 +103,54 @@ export default function AgentPwaPage() {
   }, [hydrate]);
 
   const refreshPendingCount = useCallback(async () => {
-    const count = await offlineDb.eventQueue
-      .where("sync_status")
-      .equals("PENDING")
-      .count();
-    setPendingCount(count);
-  }, []);
+    if (!userId) {
+      setPendingCount(0);
+      setConflictCount(0);
+      return;
+    }
+    await enforceOfflineCacheIsolation(userId);
+    const userEvents = await offlineDb.eventQueue
+      .where("user_id")
+      .equals(userId)
+      .toArray();
+    setPendingCount(userEvents.filter((event) => event.status === "PENDING").length);
+    setConflictCount(userEvents.filter((event) => event.status === "CONFLICT").length);
+  }, [userId]);
 
   const loadWorklist = useCallback(async () => {
+    if (!userId) return;
     setLoading(true);
     try {
+      await enforceOfflineCacheIsolation(userId);
       const res = await api.get("/cases");
-      setCases(res.data);
+      const cachedCases: CachedCase[] = res.data.map((item: CachedCase) => ({
+        ...item,
+        user_id: userId,
+        cached_at: Date.now(),
+      }));
+      setCases(cachedCases);
       setSelectedCase((current) => {
-        if (!res.data.length) return null;
+        if (!cachedCases.length) return null;
         return current &&
-          res.data.some((item: CachedCase) => item.case_id === current.case_id)
+          cachedCases.some((item) => item.case_id === current.case_id)
           ? current
-          : res.data[0];
+          : cachedCases[0];
       });
-      await offlineDb.assignedCases.clear();
-      await offlineDb.assignedCases.bulkPut(res.data);
+      const existingKeys = await offlineDb.assignedCases
+        .where("user_id")
+        .equals(userId)
+        .primaryKeys();
+      if (existingKeys.length > 0) {
+        await offlineDb.assignedCases.bulkDelete(existingKeys);
+      }
+      await offlineDb.assignedCases.bulkPut(cachedCases);
     } catch {
+      await enforceOfflineCacheIsolation(userId);
       const cached = await offlineDb.assignedCases
-        .orderBy("priority_score")
-        .reverse()
-        .toArray();
+        .where("user_id")
+        .equals(userId)
+        .sortBy("priority_score");
+      cached.reverse();
       setCases(cached);
       setSelectedCase((current) => {
         if (!cached.length) return null;
@@ -134,7 +162,7 @@ export default function AgentPwaPage() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [userId]);
 
   useEffect(() => {
     const token = localStorage.getItem("recoveriq_token");
@@ -147,12 +175,15 @@ export default function AgentPwaPage() {
       void refreshPendingCount();
     }, 0);
     return () => window.clearTimeout(timeoutId);
-  }, [router, loadWorklist, refreshPendingCount]);
+  }, [router, userId, loadWorklist, refreshPendingCount]);
 
   const handleSyncQueue = useCallback(async () => {
+    if (!userId) return;
+    await enforceOfflineCacheIsolation(userId);
     const pending = await offlineDb.eventQueue
-      .where("sync_status")
-      .equals("PENDING")
+      .where("user_id")
+      .equals(userId)
+      .filter((event) => event.status === "PENDING")
       .toArray();
     if (pending.length === 0) {
       setSyncMessage("All offline events are already synchronized.");
@@ -160,7 +191,7 @@ export default function AgentPwaPage() {
     }
     try {
       const batch = pending.map((ev) => ({
-        type: ev.type,
+        type: ev.event_type,
         case_id: ev.case_id,
         client_event_id: ev.client_event_id,
         expected_version: ev.expected_version,
@@ -172,25 +203,84 @@ export default function AgentPwaPage() {
           (p) => p.client_event_id === item.client_event_id,
         );
         if (match?.id) {
-          const newStatus = item.status.startsWith("CONFLICT")
-            ? "CONFLICT"
-            : "SYNCED";
+          const isConflict = item.status === "CONFLICT_VERSION_MISMATCH";
+          const isDenied = item.status.startsWith("DENIED_");
           await offlineDb.eventQueue.update(match.id, {
-            sync_status: newStatus,
+            status: isConflict ? "CONFLICT" : isDenied ? "FAILED" : "PENDING",
+            error_detail: isConflict
+              ? `Server case version ${item.server_version} is newer. Refresh and reconcile before retrying.`
+              : isDenied
+                ? `Server rejected event (${item.status}).`
+                : undefined,
           });
+          if (!isConflict && !isDenied) {
+            await offlineDb.eventQueue.delete(match.id);
+          }
         }
       }
       await refreshPendingCount();
       await loadWorklist();
-      setSyncMessage(
-        `Synced ${res.data.synced_count} event(s) idempotently to PostgreSQL.`,
-      );
-    } catch {
+      const conflicts = res.data.results.filter(
+        (item: { status: string }) => item.status === "CONFLICT_VERSION_MISMATCH",
+      ).length;
+      setSyncMessage(conflicts > 0
+        ? `${conflicts} event(s) need version reconciliation before syncing.`
+        : `Synced ${res.data.synced_count} event(s) idempotently to PostgreSQL.`);
+    } catch (error) {
+      console.error("Offline event synchronization failed.", error);
       setSyncMessage(
         "Sync failed—network unreachable. Events remain safely queued.",
       );
     }
-  }, [loadWorklist, refreshPendingCount]);
+  }, [loadWorklist, refreshPendingCount, userId]);
+
+  const handleRefreshAndReconcile = useCallback(async () => {
+    if (!userId) return;
+    try {
+      await enforceOfflineCacheIsolation(userId);
+      const res = await api.get("/cases");
+      const latestCases: CachedCase[] = res.data.map((item: CachedCase) => ({
+        ...item,
+        user_id: userId,
+        cached_at: Date.now(),
+      }));
+      const existingKeys = await offlineDb.assignedCases
+        .where("user_id")
+        .equals(userId)
+        .primaryKeys();
+      if (existingKeys.length > 0) {
+        await offlineDb.assignedCases.bulkDelete(existingKeys);
+      }
+      await offlineDb.assignedCases.bulkPut(latestCases);
+      const latestById = new Map(
+        latestCases.map((item) => [item.case_id, item]),
+      );
+      const conflicts = await offlineDb.eventQueue
+        .where("user_id")
+        .equals(userId)
+        .filter((event) => event.status === "CONFLICT")
+        .toArray();
+      for (const event of conflicts) {
+        const latestCase = latestById.get(event.case_id);
+        if (!latestCase || event.id === undefined) continue;
+        await offlineDb.eventQueue.update(event.id, {
+          expected_version: latestCase.version,
+          status: "PENDING",
+          error_detail: undefined,
+        });
+      }
+      setCases(latestCases);
+      setSelectedCase((current) =>
+        current ? latestById.get(current.case_id) ?? latestCases[0] ?? null : latestCases[0] ?? null,
+      );
+      await refreshPendingCount();
+      setSyncMessage("Latest cases loaded; reconciled events are being retried.");
+      await handleSyncQueue();
+    } catch (error) {
+      console.error("Unable to refresh and reconcile sync conflicts.", error);
+      setSyncMessage("Unable to refresh cases. Conflicted events remain queued.");
+    }
+  }, [handleSyncQueue, refreshPendingCount, userId]);
 
   useEffect(() => {
     const goOnline = () => {
@@ -223,14 +313,17 @@ export default function AgentPwaPage() {
     };
 
     if (!effectiveOnline) {
+      if (!userId) return;
+      await enforceOfflineCacheIsolation(userId);
       await offlineDb.eventQueue.add({
         client_event_id: eventId,
-        type: "VISIT",
+        user_id: userId,
+        event_type: "VISIT",
         case_id: selectedCase.case_id,
         expected_version: selectedCase.version,
         payload,
         created_at: new Date().toISOString(),
-        sync_status: "PENDING",
+        status: "PENDING",
       });
       await refreshPendingCount();
       setActionBanner(
@@ -262,14 +355,17 @@ export default function AgentPwaPage() {
     };
 
     if (!effectiveOnline) {
+      if (!userId) return;
+      await enforceOfflineCacheIsolation(userId);
       await offlineDb.eventQueue.add({
         client_event_id: eventId,
-        type: "NOTE",
+        user_id: userId,
+        event_type: "NOTE",
         case_id: selectedCase.case_id,
         expected_version: selectedCase.version,
         payload,
         created_at: new Date().toISOString(),
-        sync_status: "PENDING",
+        status: "PENDING",
       });
       await refreshPendingCount();
       setNoteText("");
@@ -515,6 +611,24 @@ export default function AgentPwaPage() {
                 className="px-3 py-1 bg-amber-600 hover:bg-amber-500 text-white rounded-md font-semibold flex items-center gap-1.5"
               >
                 <RefreshCw className="w-3.5 h-3.5" /> Sync Now
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {conflictCount > 0 && (
+        <div className="bg-rose-500/10 border-b border-rose-500/30 px-4 sm:px-6 py-2.5 text-xs">
+          <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2">
+            <span className="text-rose-300 font-semibold">
+              Sync Conflict Detected — Refresh &amp; Reconcile ({conflictCount})
+            </span>
+            {effectiveOnline && (
+              <button
+                onClick={handleRefreshAndReconcile}
+                className="px-3 py-1 bg-rose-700 hover:bg-rose-600 text-white rounded-md font-semibold flex items-center gap-1.5"
+              >
+                <RefreshCw className="w-3.5 h-3.5" /> Refresh &amp; Reconcile
               </button>
             )}
           </div>

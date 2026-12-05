@@ -25,4 +25,15 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
+    def validate_production_security(self) -> None:
+        if self.APP_ENV.lower() != "production":
+            return
+        if "change-me" in self.SECRET_KEY.lower() or len(self.SECRET_KEY) < 32:
+            raise RuntimeError("FATAL: Insecure SECRET_KEY configured for APP_ENV=production.")
+        if not self.RAZORPAY_WEBHOOK_SECRET.strip():
+            raise RuntimeError("FATAL: RAZORPAY_WEBHOOK_SECRET must be set in production.")
+        if self.DATABASE_URL.lower().startswith("sqlite"):
+            raise RuntimeError("FATAL: SQLite is prohibited in APP_ENV=production; configure PostgreSQL.")
+
+
 settings = Settings()

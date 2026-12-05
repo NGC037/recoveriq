@@ -41,6 +41,8 @@ async def pg_env():
             await conn.run_sync(Base.metadata.drop_all)
             await conn.run_sync(Base.metadata.create_all)
     except Exception as exc:
+        if os.getenv("TEST_POSTGRES_URL"):
+            pytest.fail(f"Configured PostgreSQL test database is unavailable: {exc}")
         pytest.skip(f"PostgreSQL test database unavailable ({PG_TEST_URL}): {exc}")
 
     SessionLocal = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)

@@ -76,6 +76,33 @@ interface Grievance {
   sla_due_date: string;
 }
 
+interface CompliancePolicy {
+  institution_type: string;
+  contact_start_hour: number;
+  contact_end_hour: number;
+  daily_nudge_cap: number;
+  require_dra_certification: boolean;
+  l2_max_waiver_pct: string;
+  l1_max_waiver_pct: string;
+}
+
+interface LearningBand {
+  risk_band: "HIGH" | "MEDIUM" | "LOW";
+  total_cases: number;
+  resolved_cases: number;
+  resolution_rate_pct: number;
+  remaining_overdue_inr: string;
+}
+
+interface SentimentCohort {
+  state: string;
+  city: string;
+  status: "VISIBLE" | "SUPPRESSED_SMALL_COHORT";
+  sentiment?: string | null;
+  distinct_borrowers?: number;
+  note_count?: number;
+}
+
 interface AuditLog {
   id: string;
   created_at: string;
@@ -139,6 +166,9 @@ export default function DashboardPage() {
   const [grievances, setGrievances] = useState<Grievance[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [chainStatus, setChainStatus] = useState<ChainStatus | null>(null);
+  const [policyDraft, setPolicyDraft] = useState<CompliancePolicy | null>(null);
+  const [learningBands, setLearningBands] = useState<LearningBand[]>([]);
+  const [sentimentCohorts, setSentimentCohorts] = useState<SentimentCohort[]>([]);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedCase, setSelectedCase] = useState<CaseDetail | null>(null);
@@ -155,18 +185,33 @@ export default function DashboardPage() {
   const fetchAllData = useCallback(async () => {
     setLoading(true);
     try {
-      const [sumRes, casesRes, setRes, grvRes, auditRes] = await Promise.all([
+      const [
+        sumRes,
+        casesRes,
+        setRes,
+        grvRes,
+        auditRes,
+        policyRes,
+        learningRes,
+        cohortsRes,
+      ] = await Promise.all([
         api.get("/dashboards/summary"),
         api.get("/cases"),
         api.get("/settlements"),
         api.get("/grievances"),
         api.get("/audit?limit=15"),
+        api.get("/governance/policy"),
+        api.get("/dashboards/learning-loop"),
+        api.get("/dashboards/sentiment-cohorts"),
       ]);
       setSummary(sumRes.data);
       setCases(casesRes.data);
       setSettlements(setRes.data);
       setGrievances(grvRes.data);
       setAuditLogs(auditRes.data);
+      setPolicyDraft(policyRes.data);
+      setLearningBands(learningRes.data.bands);
+      setSentimentCohorts(cohortsRes.data.cohorts);
     } catch (err) {
       console.error(err);
     } finally {
@@ -191,6 +236,18 @@ export default function DashboardPage() {
     setSelectedCase(res.data);
     setOverrideAgent(res.data.recommended_agents?.[0]?.agent_id || "");
     setOverrideReason("");
+  };
+
+  const handleSavePolicy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!policyDraft) return;
+    try {
+      await api.put("/governance/policy", policyDraft);
+      setActionAlert("Institutional compliance policy updated.");
+      await fetchAllData();
+    } catch (err: unknown) {
+      setActionAlert(getErrorDetail(err, "Unable to update compliance policy."));
+    }
   };
 
   const handleCsvUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -287,6 +344,7 @@ export default function DashboardPage() {
       c.borrower.full_name.toLowerCase().includes(searchQuery.toLowerCase()) ||
       c.borrower.pin_code.includes(searchQuery),
   );
+  const canEditPolicy = user?.role === "L1_MANAGER" || user?.role === "ADMIN";
 
   const bucketData = summary
     ? Object.entries(summary.dpd_buckets).map(([bucket, count]) => ({
@@ -730,6 +788,182 @@ export default function DashboardPage() {
               </div>
             )}
           </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <section className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+            <h2 className="text-sm font-semibold mb-3">
+              Institutional Compliance Policy
+            </h2>
+            {!policyDraft ? (
+              <p className="text-xs text-slate-500">Policy is unavailable.</p>
+            ) : (
+              <form onSubmit={handleSavePolicy} className="space-y-3">
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="text-xs text-slate-400">
+                    Contact start hour
+                    <input
+                      type="number"
+                      min={6}
+                      max={12}
+                      value={policyDraft.contact_start_hour}
+                      readOnly={!canEditPolicy}
+                      onChange={(e) =>
+                        setPolicyDraft({
+                          ...policyDraft,
+                          contact_start_hour: Number(e.target.value),
+                        })
+                      }
+                      className="mt-1 w-full px-2.5 py-2 bg-slate-950 border border-slate-800 rounded-lg text-slate-100 read-only:opacity-70"
+                    />
+                  </label>
+                  <label className="text-xs text-slate-400">
+                    Contact end hour
+                    <input
+                      type="number"
+                      min={17}
+                      max={21}
+                      value={policyDraft.contact_end_hour}
+                      readOnly={!canEditPolicy}
+                      onChange={(e) =>
+                        setPolicyDraft({
+                          ...policyDraft,
+                          contact_end_hour: Number(e.target.value),
+                        })
+                      }
+                      className="mt-1 w-full px-2.5 py-2 bg-slate-950 border border-slate-800 rounded-lg text-slate-100 read-only:opacity-70"
+                    />
+                  </label>
+                  <label className="text-xs text-slate-400">
+                    Daily nudge cap
+                    <input
+                      type="number"
+                      min={1}
+                      max={5}
+                      value={policyDraft.daily_nudge_cap}
+                      readOnly={!canEditPolicy}
+                      onChange={(e) =>
+                        setPolicyDraft({
+                          ...policyDraft,
+                          daily_nudge_cap: Number(e.target.value),
+                        })
+                      }
+                      className="mt-1 w-full px-2.5 py-2 bg-slate-950 border border-slate-800 rounded-lg text-slate-100 read-only:opacity-70"
+                    />
+                  </label>
+                  <label className="text-xs text-slate-400">
+                    L2 max waiver %
+                    <input
+                      type="number"
+                      min={0}
+                      max={50}
+                      step="0.01"
+                      value={policyDraft.l2_max_waiver_pct}
+                      readOnly={!canEditPolicy}
+                      onChange={(e) =>
+                        setPolicyDraft({
+                          ...policyDraft,
+                          l2_max_waiver_pct: e.target.value,
+                        })
+                      }
+                      className="mt-1 w-full px-2.5 py-2 bg-slate-950 border border-slate-800 rounded-lg text-slate-100 read-only:opacity-70"
+                    />
+                  </label>
+                  <label className="text-xs text-slate-400 col-span-2">
+                    L1 max waiver %
+                    <input
+                      type="number"
+                      min={0}
+                      max={75}
+                      step="0.01"
+                      value={policyDraft.l1_max_waiver_pct}
+                      readOnly={!canEditPolicy}
+                      onChange={(e) =>
+                        setPolicyDraft({
+                          ...policyDraft,
+                          l1_max_waiver_pct: e.target.value,
+                        })
+                      }
+                      className="mt-1 w-full px-2.5 py-2 bg-slate-950 border border-slate-800 rounded-lg text-slate-100 read-only:opacity-70"
+                    />
+                  </label>
+                </div>
+                {canEditPolicy && (
+                  <button
+                    type="submit"
+                    className="w-full py-2 bg-emerald-700 hover:bg-emerald-600 text-white rounded-lg text-xs font-semibold"
+                  >
+                    Update Policy
+                  </button>
+                )}
+              </form>
+            )}
+          </section>
+
+          <section className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+            <h2 className="text-sm font-semibold mb-3">
+              Learning Loop Outcomes by Risk Band
+            </h2>
+            <div className="space-y-2.5">
+              {learningBands.map((band) => (
+                <div
+                  key={band.risk_band}
+                  className="p-3 bg-slate-950 border border-slate-800 rounded-lg text-xs"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-slate-200">
+                      {band.risk_band}
+                    </span>
+                    <span className="text-emerald-400">
+                      {band.resolution_rate_pct}% resolved
+                    </span>
+                  </div>
+                  <p className="mt-1 text-slate-400">
+                    {band.resolved_cases}/{band.total_cases} cases · Remaining
+                    exposure ₹
+                    {Number(band.remaining_overdue_inr).toLocaleString("en-IN")}
+                  </p>
+                </div>
+              ))}
+              {learningBands.length === 0 && (
+                <p className="text-xs text-slate-500">No outcome data available.</p>
+              )}
+            </div>
+          </section>
+
+          <section className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+            <h2 className="text-sm font-semibold mb-1">
+              Privacy-Safe Sentiment Cohorts
+            </h2>
+            <p className="text-[11px] text-slate-500 mb-3">
+              Cohorts with fewer than five distinct borrowers are suppressed.
+            </p>
+            <div className="space-y-2.5 max-h-72 overflow-y-auto">
+              {sentimentCohorts.map((cohort, index) => (
+                <div
+                  key={`${cohort.state}-${cohort.city}-${cohort.sentiment ?? "suppressed"}-${index}`}
+                  className="p-3 bg-slate-950 border border-slate-800 rounded-lg text-xs"
+                >
+                  <p className="font-semibold text-slate-200">
+                    {cohort.city}, {cohort.state}
+                  </p>
+                  {cohort.status === "SUPPRESSED_SMALL_COHORT" ? (
+                    <p className="mt-1 text-amber-400">
+                      SUPPRESSED_SMALL_COHORT
+                    </p>
+                  ) : (
+                    <p className="mt-1 text-slate-400">
+                      {cohort.sentiment ?? "Unclassified"} ·{" "}
+                      {cohort.distinct_borrowers} borrowers · {cohort.note_count} notes
+                    </p>
+                  )}
+                </div>
+              ))}
+              {sentimentCohorts.length === 0 && (
+                <p className="text-xs text-slate-500">No sentiment cohorts available.</p>
+              )}
+            </div>
+          </section>
         </div>
 
         {/* Hash-Chained Audit Flight Recorder with Tamper Verification */}
