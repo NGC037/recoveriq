@@ -1,10 +1,11 @@
 import { create } from "zustand";
+import { offlineDb } from "@/lib/offlineDb";
 
-export interface UserProfile {
+interface UserProfile {
   id: string;
-  full_name: string;
   email: string;
-  role: "AGENT" | "L2_MANAGER" | "L1_MANAGER" | "EXECUTIVE" | "ADMIN";
+  full_name: string;
+  role: string;
   branch_code: string;
   tenant_id: string;
 }
@@ -13,7 +14,7 @@ interface AuthState {
   token: string | null;
   user: UserProfile | null;
   setAuth: (token: string, user: UserProfile) => void;
-  logout: () => void;
+  logout: () => Promise<void>;
   hydrate: () => void;
 }
 
@@ -25,9 +26,15 @@ export const useAuthStore = create<AuthState>((set) => ({
     localStorage.setItem("recoveriq_user", JSON.stringify(user));
     set({ token, user });
   },
-  logout: () => {
+  logout: async () => {
     localStorage.removeItem("recoveriq_token");
     localStorage.removeItem("recoveriq_user");
+    try {
+      await offlineDb.assignedCases.clear();
+      await offlineDb.eventQueue.clear();
+    } catch {
+      // Ignore IndexedDB cleanup errors in SSR/private contexts
+    }
     set({ token: null, user: null });
   },
   hydrate: () => {

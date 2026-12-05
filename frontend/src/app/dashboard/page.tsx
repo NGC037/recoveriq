@@ -254,6 +254,22 @@ export default function DashboardPage() {
     }
   };
 
+  const handleReleaseGrievanceHold = async (ticketId: string) => {
+    try {
+      await api.post(`/grievances/${ticketId}/release`, {
+        resume_state: "IN_PROGRESS",
+        release_notes:
+          "Nodal officer verified grievance resolution; releasing HUMAN_REVIEW hold.",
+      });
+      setActionAlert(
+        "HUMAN_REVIEW hold released; case resumed to IN_PROGRESS.",
+      );
+      await fetchAllData();
+    } catch (err: unknown) {
+      setActionAlert(getErrorDetail(err, "Unable to release grievance hold."));
+    }
+  };
+
   const handleVerifyAuditChain = async () => {
     try {
       const res = await api.get("/audit/verify");
@@ -692,14 +708,23 @@ export default function DashboardPage() {
                         SLA Due: {g.sla_due_date} · Status: {g.status}
                       </p>
                     </div>
-                    {g.status !== "RESOLVED" && (
-                      <button
-                        onClick={() => handleResolveGrievance(g.id)}
-                        className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded font-medium shrink-0"
-                      >
-                        Resolve
-                      </button>
-                    )}
+                    <div className="flex gap-1.5 shrink-0">
+                      {g.status !== "RESOLVED" ? (
+                        <button
+                          onClick={() => handleResolveGrievance(g.id)}
+                          className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded font-medium"
+                        >
+                          Resolve
+                        </button>
+                      ) : (
+                        <button
+                          onClick={() => handleReleaseGrievanceHold(g.id)}
+                          className="px-2.5 py-1 bg-amber-600 hover:bg-amber-500 text-white rounded font-medium"
+                        >
+                          Release Hold
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ))}
               </div>

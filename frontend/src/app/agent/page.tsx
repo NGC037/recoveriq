@@ -84,6 +84,8 @@ export default function AgentPwaPage() {
 
   const [settleAmount, setSettleAmount] = useState("");
   const [settleReason, setSettleReason] = useState("");
+  const [grievanceCategory, setGrievanceCategory] = useState("WRONG_BALANCE");
+  const [grievanceDesc, setGrievanceDesc] = useState("");
 
   const effectiveOnline = isOnline && !simulateOffline;
 
@@ -92,14 +94,6 @@ export default function AgentPwaPage() {
     if (typeof window !== "undefined" && "serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(() => {});
     }
-    const goOnline = () => setIsOnline(true);
-    const goOffline = () => setIsOnline(false);
-    window.addEventListener("online", goOnline);
-    window.addEventListener("offline", goOffline);
-    return () => {
-      window.removeEventListener("online", goOnline);
-      window.removeEventListener("offline", goOffline);
-    };
   }, [hydrate]);
 
   const refreshPendingCount = useCallback(async () => {
@@ -155,7 +149,7 @@ export default function AgentPwaPage() {
     return () => window.clearTimeout(timeoutId);
   }, [router, loadWorklist, refreshPendingCount]);
 
-  const handleSyncQueue = async () => {
+  const handleSyncQueue = useCallback(async () => {
     const pending = await offlineDb.eventQueue
       .where("sync_status")
       .equals("PENDING")
@@ -196,7 +190,21 @@ export default function AgentPwaPage() {
         "Sync failed—network unreachable. Events remain safely queued.",
       );
     }
-  };
+  }, [loadWorklist, refreshPendingCount]);
+
+  useEffect(() => {
+    const goOnline = () => {
+      setIsOnline(true);
+      void handleSyncQueue();
+    };
+    const goOffline = () => setIsOnline(false);
+    window.addEventListener("online", goOnline);
+    window.addEventListener("offline", goOffline);
+    return () => {
+      window.removeEventListener("online", goOnline);
+      window.removeEventListener("offline", goOffline);
+    };
+  }, [handleSyncQueue]);
 
   const handleCheckIn = async (isSos = false) => {
     if (!selectedCase) return;
@@ -395,6 +403,37 @@ export default function AgentPwaPage() {
       setSettleReason("");
     } catch (err: unknown) {
       setActionBanner(getErrorDetail(err, "Settlement request failed."));
+    }
+  };
+
+  const handleLogGrievance = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedCase || !grievanceDesc.trim()) return;
+    if (!effectiveOnline) {
+      setActionBanner("Connect to the internet to log a borrower grievance.");
+      return;
+    }
+
+    try {
+      const res = await api.post("/grievances", {
+        case_id: selectedCase.case_id,
+        category: grievanceCategory,
+        description: grievanceDesc,
+      });
+      setActionBanner(
+        `Grievance logged (${res.data.ticket_id.slice(0, 8)}). Case placed on HUMAN_REVIEW hold.`,
+      );
+      setGrievanceDesc("");
+      setSelectedCase((current) =>
+        current?.case_id === selectedCase.case_id
+          ? { ...current, state: res.data.case_state }
+          : current,
+      );
+      await loadWorklist();
+    } catch (err: unknown) {
+      setActionBanner(
+        getErrorDetail(err, "Unable to log borrower grievance."),
+      );
     }
   };
 
@@ -760,7 +799,50 @@ export default function AgentPwaPage() {
                     )}
                   </div>
 
-                  {/* 3. Promise-to-Pay (PTP) */}
+                  {/* 3. Borrower Grievance Hold */}
+                  <form
+                    onSubmit={handleLogGrievance}
+                    className="md:col-span-2 bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-2.5"
+                  >
+                    <h3 className="text-xs font-bold uppercase text-slate-300">
+                      Log Borrower Grievance · Places Case on Human Review Hold
+                    </h3>
+                    <select
+                      value={grievanceCategory}
+                      onChange={(e) => setGrievanceCategory(e.target.value)}
+                      className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-xs"
+                    >
+                      <option value="WRONG_BALANCE">Wrong balance</option>
+                      <option value="HARASSMENT_OR_COERCION">
+                        Harassment or coercion
+                      </option>
+                      <option value="QUIET_HOUR_VIOLATION">
+                        Quiet-hour violation
+                      </option>
+                      <option value="UNAUTHORIZED_CONTACT">
+                        Unauthorized contact
+                      </option>
+                    </select>
+                    <textarea
+                      required
+                      rows={3}
+                      value={grievanceDesc}
+                      onChange={(e) => setGrievanceDesc(e.target.value)}
+                      placeholder="Describe the borrower's complaint..."
+                      className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-xs"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!effectiveOnline}
+                      className="w-full py-2 bg-rose-700 hover:bg-rose-600 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-lg text-xs font-semibold"
+                    >
+                      {effectiveOnline
+                        ? "Log Grievance & Place Hold"
+                        : "Connect to Log Grievance"}
+                    </button>
+                  </form>
+
+                  {/* 4. Promise-to-Pay (PTP) */}
                   {effectiveOnline && (
                     <form
                       onSubmit={handleCreatePtp}
@@ -796,7 +878,7 @@ export default function AgentPwaPage() {
                     </form>
                   )}
 
-                  {/* 4. On-Spot Cash Collection with 6-Digit Borrower OTP */}
+                  {/* 5. On-Spot Cash Collection with 6-Digit Borrower OTP */}
                   {effectiveOnline && (
                     <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-2.5">
                       <h3 className="text-xs font-bold uppercase text-slate-300 flex items-center gap-1.5">
@@ -842,7 +924,7 @@ export default function AgentPwaPage() {
                     </div>
                   )}
 
-                  {/* 5. Request Settlement / Waiver Offer */}
+                  {/* 6. Request Settlement / Waiver Offer */}
                   {effectiveOnline && (
                     <form
                       onSubmit={handleRequestSettlement}

@@ -56,6 +56,7 @@ async def list_cases(
                 "is_operational_default": loan.is_operational_default
             },
             "borrower": {
+                "id": borrower.id,
                 "full_name": borrower.full_name,
                 "phone": (
                     borrower.phone
@@ -118,6 +119,7 @@ async def get_case_detail(
             "is_operational_default": loan.is_operational_default
         },
         "borrower": {
+            "id": borrower.id,
             "full_name": borrower.full_name,
             "phone": (
                 mask_phone(borrower.phone)
