@@ -7,7 +7,7 @@ from app.core.security import get_current_user, require_roles, mask_phone, mask_
 from app.models.tenant import User
 from app.models.loan import Borrower, LoanAccount
 from app.models.case import RecoveryCase, RiskAssessment, AgentAssignment
-from app.services.allocator import recommend_and_rank_agents
+from app.services.allocator import is_agent_certified, recommend_agents_for_case
 from app.services.audit_logger import log_audit_event
 from app.services.state_machine import transition_case_state
 
@@ -57,7 +57,11 @@ async def list_cases(
             },
             "borrower": {
                 "full_name": borrower.full_name,
-                "phone": borrower.phone if is_assigned_agent else mask_phone(borrower.phone),
+                "phone": (
+                    borrower.phone
+                    if is_assigned_agent and current_user.role != "EXECUTIVE"
+                    else mask_phone(borrower.phone)
+                ),
                 "pin_code": borrower.pin_code,
                 "city": borrower.city,
                 "preferred_language": borrower.preferred_language
@@ -92,7 +96,7 @@ async def get_case_detail(
         .limit(1)
     )).scalar_one_or_none()
 
-    candidates = await recommend_and_rank_agents(db, current_user.tenant_id, borrower, loan)
+    candidates = await recommend_agents_for_case(db, current_user.tenant_id, borrower, loan)
 
     return {
         "case": {
@@ -115,7 +119,11 @@ async def get_case_detail(
         },
         "borrower": {
             "full_name": borrower.full_name,
-            "phone": borrower.phone,
+            "phone": (
+                mask_phone(borrower.phone)
+                if current_user.role == "EXECUTIVE"
+                else borrower.phone
+            ),
             "pin_code": borrower.pin_code,
             "city": borrower.city,
             "state": borrower.state,
@@ -143,17 +151,38 @@ async def reassign_case(
     if len(body.override_reason.strip()) < 5:
         raise HTTPException(status_code=400, detail="A clear override reason is mandatory for audit.")
 
-    case = (await db.execute(
-        select(RecoveryCase).where(RecoveryCase.id == case_id, RecoveryCase.tenant_id == current_user.tenant_id)
-    )).scalar_one_or_none()
-    if not case:
+    case_row = (await db.execute(
+        select(RecoveryCase, Borrower)
+        .join(LoanAccount, RecoveryCase.loan_id == LoanAccount.id)
+        .join(Borrower, LoanAccount.borrower_id == Borrower.id)
+        .where(RecoveryCase.id == case_id, RecoveryCase.tenant_id == current_user.tenant_id)
+    )).first()
+    if not case_row:
         raise HTTPException(status_code=404, detail="Case not found")
+    case, borrower = case_row
+
+    if (
+        current_user.role == "L2_MANAGER"
+        and current_user.branch_code
+        and borrower.branch_code
+        and borrower.branch_code != current_user.branch_code
+    ):
+        raise HTTPException(status_code=403, detail="Access denied: Case belongs to another branch.")
 
     agent = (await db.execute(
         select(User).where(User.id == body.agent_id, User.tenant_id == current_user.tenant_id, User.role == "AGENT")
     )).scalar_one_or_none()
     if not agent or agent.is_on_leave or not agent.is_active:
         raise HTTPException(status_code=400, detail="Target agent is ineligible or on leave.")
+    if borrower.branch_code and agent.branch_code not in {borrower.branch_code, None}:
+        raise HTTPException(status_code=400, detail="Target agent is not eligible for the case branch.")
+
+    certified, certification_status = await is_agent_certified(db, current_user.tenant_id, agent.id)
+    if not certified:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Target agent is not certified: {certification_status}.",
+        )
 
     prev_agent = case.assigned_agent_id
     case.assigned_agent_id = agent.id

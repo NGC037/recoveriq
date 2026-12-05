@@ -32,6 +32,7 @@ class User(Base):
     pin_codes: Mapped[list] = mapped_column(JSON, default=list)
     languages: Mapped[list] = mapped_column(JSON, default=lambda: ["en", "hi"])
     max_capacity: Mapped[int] = mapped_column(Integer, default=25)
+    experience_years: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     performance_score: Mapped[float] = mapped_column(default=75.0)
     is_on_leave: Mapped[bool] = mapped_column(Boolean, default=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)

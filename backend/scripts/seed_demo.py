@@ -7,7 +7,7 @@ from app.models.tenant import Tenant, User
 from app.models.loan import Borrower, LoanAccount
 from app.models.case import RecoveryCase, RiskAssessment, AgentAssignment
 from app.services.risk_engine import calculate_risk_and_channel
-from app.services.allocator import recommend_and_rank_agents
+from app.services.allocator import recommend_agents_for_case
 from app.services.audit_logger import log_audit_event
 
 BRANCHES = [
@@ -122,7 +122,7 @@ async def seed():
             ))
 
             if case.recommended_channel == "FIELD_WORK_QUEUE":
-                candidates = await recommend_and_rank_agents(db, tenant.id, borrower, loan)
+                candidates = await recommend_agents_for_case(db, tenant.id, borrower, loan)
                 if candidates:
                     top = candidates[0]
                     case.assigned_agent_id = top["agent_id"]

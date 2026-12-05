@@ -19,6 +19,8 @@ from app.models.tenant import Tenant, User
 from app.models.loan import Borrower, LoanAccount
 from app.models.case import RecoveryCase
 from app.models.audit import AuditEvent
+from app.models.agency import AgentCertification
+from app.models.policy import CompliancePolicy
 
 TEST_DB_URL = "sqlite+aiosqlite:///:memory:"
 
@@ -58,6 +60,10 @@ async def p0_env():
             tenant_id=t1.id, email="agentb@p0.in", full_name="Agent B",
             hashed_password=pw, role="AGENT", branch_code="MUM", pin_codes=["400050"]
         )
+        agent_del = User(
+            tenant_id=t1.id, email="agentdel@p0.in", full_name="Delhi Agent",
+            hashed_password=pw, role="AGENT", branch_code="DEL", pin_codes=["400050"]
+        )
         mgr_del = User(
             tenant_id=t1.id, email="mgr_del@p0.in", full_name="Delhi Manager",
             hashed_password=pw, role="L2_MANAGER", branch_code="DEL"
@@ -66,7 +72,11 @@ async def p0_env():
             tenant_id=t1.id, email="mgr_mum@p0.in", full_name="Mumbai Manager",
             hashed_password=pw, role="L2_MANAGER", branch_code="MUM"
         )
-        db.add_all([agent_a, agent_b, mgr_del, mgr_mum])
+        executive = User(
+            tenant_id=t1.id, email="exec@p0.in", full_name="Executive",
+            hashed_password=pw, role="EXECUTIVE", branch_code="HQ"
+        )
+        db.add_all([agent_a, agent_b, agent_del, mgr_del, mgr_mum, executive])
         await db.flush()
 
         borrower = Borrower(
@@ -94,6 +104,8 @@ async def p0_env():
             "tenant_id": t1.id,
             "borrower_id": borrower.id,
             "case_id": case.id,
+            "agent_b_id": agent_b.id,
+            "agent_del_id": agent_del.id,
             "SessionLocal": SessionLocal,
         }
 
@@ -361,3 +373,68 @@ async def test_p0_4_audit_sequence_and_deletion_detection(p0_env):
         res2 = await verify_tenant_audit_chain(db, p0_env["tenant_id"])
         assert res2["valid"] is False
         assert "SEQUENCE_GAP_OR_DELETION" in res2["reason"]
+
+@pytest.mark.asyncio
+async def test_case_reassignment_certification_branch_scope_and_executive_phone_masking(p0_env):
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        token_exec = await _token(client, "exec@p0.in")
+        headers_exec = {"Authorization": f"Bearer {token_exec}"}
+
+        list_response = await client.get("/api/v1/cases", headers=headers_exec)
+        assert list_response.status_code == 200
+        assert list_response.json()[0]["borrower"]["phone"] == "******0001"
+
+        detail_response = await client.get(
+            f"/api/v1/cases/{p0_env['case_id']}", headers=headers_exec
+        )
+        assert detail_response.status_code == 200
+        assert detail_response.json()["borrower"]["phone"] == "******0001"
+
+        token_del = await _token(client, "mgr_del@p0.in")
+        out_of_scope = await client.post(
+            f"/api/v1/cases/{p0_env['case_id']}/reassign",
+            json={"agent_id": p0_env["agent_b_id"], "override_reason": "Branch test"},
+            headers={"Authorization": f"Bearer {token_del}"},
+        )
+        assert out_of_scope.status_code == 403
+
+        token_mum = await _token(client, "mgr_mum@p0.in")
+        headers_mum = {"Authorization": f"Bearer {token_mum}"}
+        wrong_agent_branch = await client.post(
+            f"/api/v1/cases/{p0_env['case_id']}/reassign",
+            json={"agent_id": p0_env["agent_del_id"], "override_reason": "Branch test"},
+            headers=headers_mum,
+        )
+        assert wrong_agent_branch.status_code == 400
+
+        async with p0_env["SessionLocal"]() as db:
+            db.add(CompliancePolicy(
+                tenant_id=p0_env["tenant_id"],
+                require_dra_certification=True,
+            ))
+            await db.commit()
+
+        uncertified = await client.post(
+            f"/api/v1/cases/{p0_env['case_id']}/reassign",
+            json={"agent_id": p0_env["agent_b_id"], "override_reason": "Certification test"},
+            headers=headers_mum,
+        )
+        assert uncertified.status_code == 400
+        assert "not certified" in uncertified.json()["detail"].lower()
+
+        async with p0_env["SessionLocal"]() as db:
+            db.add(AgentCertification(
+                tenant_id=p0_env["tenant_id"],
+                user_id=p0_env["agent_b_id"],
+                dra_certificate_number="DRA-P0-VALID",
+                certified_until=date.today() + timedelta(days=30),
+            ))
+            await db.commit()
+
+        reassigned = await client.post(
+            f"/api/v1/cases/{p0_env['case_id']}/reassign",
+            json={"agent_id": p0_env["agent_b_id"], "override_reason": "Certified transfer"},
+            headers=headers_mum,
+        )
+        assert reassigned.status_code == 200

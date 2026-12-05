@@ -11,7 +11,7 @@ from app.core.security import get_current_user, require_roles, mask_phone, mask_
 from app.models.tenant import Tenant, User
 from app.models.loan import Borrower, LoanAccount
 from app.models.case import RecoveryCase, RiskAssessment, AgentAssignment
-from app.services.allocator import recommend_and_rank_agents
+from app.services.allocator import recommend_agents_for_case
 from app.services.audit_logger import log_audit_event
 from app.services.risk_engine import calculate_risk_and_channel
 
@@ -55,6 +55,12 @@ async def import_csv(
         try:
             if not loan_ref or not borrower_ref:
                 raise ValueError("loan_account_id and borrower_ref are required")
+            branch_code = (row.get("branch_code") or "").strip()
+            if current_user.role == "L2_MANAGER":
+                if branch_code and branch_code != current_user.branch_code:
+                    raise ValueError("branch_code must match the importing manager's branch")
+                branch_code = current_user.branch_code
+            branch_code = branch_code or current_user.branch_code
             if loan_ref in seen_refs:
                 duplicates += 1
                 continue
@@ -99,6 +105,7 @@ async def import_csv(
                         full_name=row["borrower_name"].strip(),
                         phone=row["phone"].strip(),
                         pin_code=row["pin_code"].strip(),
+                        branch_code=branch_code,
                         city=row["city"].strip(),
                         state=row["state"].strip(),
                         preferred_language=row["language"].strip(),
@@ -142,7 +149,7 @@ async def import_csv(
             ))
 
             if auto_allocate and evaluation["recommended_channel"] == "FIELD_WORK_QUEUE":
-                candidates = await recommend_and_rank_agents(db, current_user.tenant_id, borrower, loan)
+                candidates = await recommend_agents_for_case(db, current_user.tenant_id, borrower, loan)
                 if candidates:
                     case.assigned_agent_id = candidates[0]["agent_id"]
                     case.state = "ASSIGNED"
@@ -248,7 +255,7 @@ async def get_case_detail(
         .limit(1)
     )).scalar_one_or_none()
 
-    candidates = await recommend_and_rank_agents(db, current_user.tenant_id, borrower, loan)
+    candidates = await recommend_agents_for_case(db, current_user.tenant_id, borrower, loan)
 
     return {
         "case": {

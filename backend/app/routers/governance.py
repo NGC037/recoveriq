@@ -13,6 +13,8 @@ from app.models.grievance import GrievanceTicket
 from app.services.state_machine import transition_case_state
 from app.services.audit_logger import log_audit_event
 from app.services.audit_verifier import verify_tenant_audit_chain
+from decimal import Decimal
+from app.models.policy import CompliancePolicy
 
 router = APIRouter(tags=["Governance, Compliance & Audit"])
 
@@ -47,6 +49,15 @@ class GrievanceResolveRequest(BaseModel):
 class GrievanceReleaseRequest(BaseModel):
     resume_state: Literal["IN_PROGRESS", "FIELD_ASSIGNED"] = "IN_PROGRESS"
     release_notes: str = Field(min_length=5, max_length=2000)
+
+class CompliancePolicyUpdateRequest(BaseModel):
+    institution_type: Literal["BANK", "NBFC", "ARC"] = "NBFC"
+    contact_start_hour: int = Field(default=8, ge=6, le=12)
+    contact_end_hour: int = Field(default=19, ge=17, le=21)
+    daily_nudge_cap: int = Field(default=2, ge=1, le=5)
+    require_dra_certification: bool = True
+    l2_max_waiver_pct: Decimal = Field(default=Decimal("25.00"), ge=Decimal("0.00"), le=Decimal("50.00"))
+    l1_max_waiver_pct: Decimal = Field(default=Decimal("50.00"), ge=Decimal("0.00"), le=Decimal("75.00"))
 
 @router.post("/governance/agencies")
 async def register_recovery_agency(
@@ -307,3 +318,73 @@ async def release_grievance_human_hold(
         "case_state": case.state,
         "hold_released_by": current_user.id,
     }
+
+@router.get("/governance/policy")
+async def get_tenant_compliance_policy(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    pol = (
+        await db.execute(select(CompliancePolicy).where(CompliancePolicy.tenant_id == current_user.tenant_id))
+    ).scalar_one_or_none()
+    if not pol:
+        return {
+            "tenant_id": current_user.tenant_id,
+            "institution_type": "NBFC",
+            "contact_start_hour": 8,
+            "contact_end_hour": 19,
+            "daily_nudge_cap": 2,
+            "require_dra_certification": True,
+            "l2_max_waiver_pct": "25.00",
+            "l1_max_waiver_pct": "50.00",
+        }
+    return {
+        "tenant_id": pol.tenant_id,
+        "institution_type": pol.institution_type,
+        "contact_start_hour": pol.contact_start_hour,
+        "contact_end_hour": pol.contact_end_hour,
+        "daily_nudge_cap": pol.daily_nudge_cap,
+        "require_dra_certification": pol.require_dra_certification,
+        "l2_max_waiver_pct": str(pol.l2_max_waiver_pct),
+        "l1_max_waiver_pct": str(pol.l1_max_waiver_pct),
+    }
+
+@router.put("/governance/policy")
+async def upsert_tenant_compliance_policy(
+    body: CompliancePolicyUpdateRequest,
+    current_user: User = Depends(require_roles(["L1_MANAGER", "ADMIN"])),
+    db: AsyncSession = Depends(get_db)
+):
+    pol = (
+        await db.execute(select(CompliancePolicy).where(CompliancePolicy.tenant_id == current_user.tenant_id))
+    ).scalar_one_or_none()
+    if pol:
+        pol.institution_type = body.institution_type
+        pol.contact_start_hour = body.contact_start_hour
+        pol.contact_end_hour = body.contact_end_hour
+        pol.daily_nudge_cap = body.daily_nudge_cap
+        pol.require_dra_certification = body.require_dra_certification
+        pol.l2_max_waiver_pct = body.l2_max_waiver_pct
+        pol.l1_max_waiver_pct = body.l1_max_waiver_pct
+        pol.updated_by = current_user.id
+        pol.updated_at = datetime.now(timezone.utc)
+    else:
+        pol = CompliancePolicy(
+            tenant_id=current_user.tenant_id,
+            institution_type=body.institution_type,
+            contact_start_hour=body.contact_start_hour,
+            contact_end_hour=body.contact_end_hour,
+            daily_nudge_cap=body.daily_nudge_cap,
+            require_dra_certification=body.require_dra_certification,
+            l2_max_waiver_pct=body.l2_max_waiver_pct,
+            l1_max_waiver_pct=body.l1_max_waiver_pct,
+            updated_by=current_user.id,
+        )
+        db.add(pol)
+
+    await log_audit_event(
+        db, current_user.tenant_id, current_user.id, "COMPLIANCE_POLICY_UPDATED", "CompliancePolicy", pol.id,
+        body.model_dump(mode="json")
+    )
+    await db.commit()
+    return {"status": "UPDATED", "tenant_id": current_user.tenant_id}
