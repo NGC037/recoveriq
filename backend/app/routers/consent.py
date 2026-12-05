@@ -105,9 +105,9 @@ async def send_compliant_nudge(
         db=db,
         tenant_id=current_user.tenant_id,
         borrower_id=borrower.id,
-        case_state=case.state,
+        case_id=case.id,
         channel=body.channel,
-        local_hour_24=ist_hour,
+        override_local_hour=ist_hour,
     )
 
     msg_text = render_template(

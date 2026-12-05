@@ -22,6 +22,8 @@ class VisitLog(Base):
     gps_status: Mapped[str] = mapped_column(String(20), nullable=False)
     outcome: Mapped[str] = mapped_column(String(40), nullable=False)
     is_sos_triggered: Mapped[bool] = mapped_column(Boolean, default=False)
+    sos_acknowledged_by: Mapped[str | None] = mapped_column(String(36), ForeignKey("users.id"), nullable=True)
+    sos_acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
@@ -54,4 +56,7 @@ class PromiseToPay(Base):
     promised_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
     promised_date: Mapped[date] = mapped_column(Date, nullable=False)
     state: Mapped[str] = mapped_column(String(20), default="ACTIVE", index=True)
+    parent_ptp_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("promises_to_pay.id"), index=True, nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))

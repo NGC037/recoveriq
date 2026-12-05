@@ -16,6 +16,7 @@ from app.workers.tasks import (
     process_expired_ptps,
     process_expired_settlements,
     reconcile_delivery_receipt,
+    process_voice_note_transcription,
 )
 
 logger = logging.getLogger("recoveriq.worker")
@@ -23,19 +24,37 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 
 _STOP_EVENT = asyncio.Event()
 
+
+async def _sweep_expired_ptps(db, payload: dict) -> dict:
+    count = await process_expired_ptps(db, payload.get("tenant_id"))
+    return {"expired_ptps": count}
+
+
+async def _sweep_expired_settlements(db, payload: dict) -> dict:
+    count = await process_expired_settlements(db, payload.get("tenant_id"))
+    return {"expired_settlements": count}
+
+
+async def _reconcile_delivery_receipt(db, payload: dict) -> dict:
+    return await reconcile_delivery_receipt(db, payload)
+
+
+TASK_HANDLERS = {
+    "SWEEP_EXPIRED_PTPS": _sweep_expired_ptps,
+    "SWEEP_EXPIRED_SETTLEMENTS": _sweep_expired_settlements,
+    "RECONCILE_DELIVERY_RECEIPT": _reconcile_delivery_receipt,
+    "TRANSCRIBE_VOICE_NOTE": process_voice_note_transcription,
+}
+
+
 async def execute_job_envelope(envelope: dict) -> dict:
     task_name = envelope["task_name"]
     payload = envelope.get("payload", {})
-    async with AsyncSessionLocal() as db:
-        if task_name == "SWEEP_EXPIRED_PTPS":
-            count = await process_expired_ptps(db, payload.get("tenant_id"))
-            return {"expired_ptps": count}
-        if task_name == "SWEEP_EXPIRED_SETTLEMENTS":
-            count = await process_expired_settlements(db, payload.get("tenant_id"))
-            return {"expired_settlements": count}
-        if task_name == "RECONCILE_DELIVERY_RECEIPT":
-            return await reconcile_delivery_receipt(db, payload)
+    handler = TASK_HANDLERS.get(task_name)
+    if not handler:
         raise ValueError(f"Unknown background task: {task_name}")
+    async with AsyncSessionLocal() as db:
+        return await handler(db, payload)
 
 async def process_one_job(redis_client, raw_job: str) -> str:
     envelope = json.loads(raw_job)

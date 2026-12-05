@@ -1,6 +1,7 @@
+from decimal import Decimal
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, desc
+from sqlalchemy import select, func, desc, distinct
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.models.tenant import User
@@ -11,6 +12,7 @@ from app.models.finance import Payment
 from app.models.audit import AuditEvent
 
 router = APIRouter(tags=["Dashboards & Audit"])
+MIN_COHORT_DISTINCT_BORROWERS = 5
 
 @router.get("/dashboards/summary")
 async def get_dashboard_summary(
@@ -107,3 +109,103 @@ async def get_audit_trail(
         }
         for e in events
     ]
+
+
+@router.get("/dashboards/sentiment-cohorts")
+async def get_privacy_safe_sentiment_cohorts(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = (
+        select(
+            Borrower.state,
+            Borrower.city,
+            BorrowerNote.sentiment_label,
+            func.count(distinct(Borrower.id)).label("distinct_borrowers"),
+            func.count(BorrowerNote.id).label("note_count"),
+        )
+        .join(RecoveryCase, RecoveryCase.id == BorrowerNote.case_id)
+        .join(LoanAccount, LoanAccount.id == RecoveryCase.loan_id)
+        .join(Borrower, Borrower.id == LoanAccount.borrower_id)
+        .where(BorrowerNote.tenant_id == current_user.tenant_id)
+        .group_by(Borrower.state, Borrower.city, BorrowerNote.sentiment_label)
+    )
+    rows = (await db.execute(stmt)).all()
+
+    grouped: dict[tuple[str | None, str | None], list[tuple[str | None, int, int]]] = {}
+    for state, city, sentiment, distinct_borrowers, note_count in rows:
+        location = (state, city)
+        grouped.setdefault(location, []).append(
+            (sentiment, distinct_borrowers or 0, note_count or 0)
+        )
+
+    cohorts = []
+    for (state, city), groups in grouped.items():
+        if any(count < MIN_COHORT_DISTINCT_BORROWERS for _, count, _ in groups):
+            cohorts.append({
+                "state": state or "UNKNOWN",
+                "city": city or "UNKNOWN",
+                "status": "SUPPRESSED_SMALL_COHORT",
+                "min_k_threshold": MIN_COHORT_DISTINCT_BORROWERS,
+            })
+            continue
+        cohorts.extend(
+            {
+                "state": state or "UNKNOWN",
+                "city": city or "UNKNOWN",
+                "sentiment": sentiment,
+                "distinct_borrowers": distinct_borrowers,
+                "note_count": note_count,
+                "status": "VISIBLE",
+            }
+            for sentiment, distinct_borrowers, note_count in groups
+        )
+
+    return {
+        "min_k_threshold": MIN_COHORT_DISTINCT_BORROWERS,
+        "cohorts": cohorts,
+    }
+
+
+@router.get("/dashboards/learning-loop")
+async def get_learning_loop_outcomes(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    cases = (
+        await db.execute(
+            select(RecoveryCase, LoanAccount)
+            .join(LoanAccount, LoanAccount.id == RecoveryCase.loan_id)
+            .where(RecoveryCase.tenant_id == current_user.tenant_id)
+        )
+    ).all()
+
+    bands: dict[str, dict[str, object]] = {
+        "HIGH": {"total_cases": 0, "resolved_cases": 0, "total_overdue_inr": Decimal("0.00")},
+        "MEDIUM": {"total_cases": 0, "resolved_cases": 0, "total_overdue_inr": Decimal("0.00")},
+        "LOW": {"total_cases": 0, "resolved_cases": 0, "total_overdue_inr": Decimal("0.00")},
+    }
+    for case, loan in cases:
+        band = case.priority_band if case.priority_band in bands else "MEDIUM"
+        bands[band]["total_cases"] = int(bands[band]["total_cases"]) + 1
+        if case.state in {"RESOLVED", "CLOSED_EXTERNAL_LMS"}:
+            bands[band]["resolved_cases"] = int(bands[band]["resolved_cases"]) + 1
+        bands[band]["total_overdue_inr"] = (
+            Decimal(str(bands[band]["total_overdue_inr"]))
+            + Decimal(str(loan.overdue_amount))
+        )
+
+    summary = []
+    for band_name, stats in bands.items():
+        total = int(stats["total_cases"])
+        resolved = int(stats["resolved_cases"])
+        rate = round((resolved / total) * 100, 2) if total > 0 else 0.0
+        remaining_overdue = Decimal(str(stats["total_overdue_inr"]))
+        summary.append({
+            "risk_band": band_name,
+            "total_cases": total,
+            "resolved_cases": resolved,
+            "resolution_rate_pct": rate,
+            "remaining_overdue_inr": str(remaining_overdue.quantize(Decimal("0.01"))),
+        })
+    return {"bands": summary}

@@ -9,6 +9,7 @@ from app.core.security import get_current_user, require_roles
 from app.core.permissions import authorize_case_access
 from app.models.tenant import User
 from app.models.settlement import SettlementOffer
+from app.models.policy import CompliancePolicy
 from app.services.audit_logger import log_audit_event
 
 router = APIRouter(tags=["Settlements & Waivers"])
@@ -126,6 +127,13 @@ async def decide_settlement_offer(
 
     # Enforce tenant + branch authorization on the underlying case
     _, loan, _ = await authorize_case_access(db, offer.case_id, current_user, require_write=True, lock_row=True)
+    policy = (
+        await db.execute(
+            select(CompliancePolicy).where(CompliancePolicy.tenant_id == current_user.tenant_id)
+        )
+    ).scalar_one_or_none()
+    l2_limit = policy.l2_max_waiver_pct if policy else MAX_L2_WAIVER_PCT
+    l1_limit = policy.l1_max_waiver_pct if policy else MAX_L1_WAIVER_PCT
 
     if offer.status != "PENDING_APPROVAL":
         raise HTTPException(status_code=400, detail=f"Settlement offer already finalized ({offer.status}).")
@@ -148,12 +156,17 @@ async def decide_settlement_offer(
             detail=f"Proposed settlement ({offer.proposed_settlement_amount}) is no longer below latest overdue balance ({latest_overdue})."
         )
 
-    # Enforce authority matrix: L2_MANAGER capped at 25% waiver
-    if body.decision == "APPROVED" and current_user.role == "L2_MANAGER" and offer.waiver_percentage > MAX_L2_WAIVER_PCT:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"L2_MANAGER approval limit is {MAX_L2_WAIVER_PCT}%; escalate {offer.waiver_percentage}% waiver to L1_MANAGER."
-        )
+    if body.decision == "APPROVED":
+        if current_user.role == "L2_MANAGER" and offer.waiver_percentage > l2_limit:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"L2_MANAGER approval limit is {l2_limit}%; escalate {offer.waiver_percentage}% waiver to L1_MANAGER."
+            )
+        if current_user.role == "L1_MANAGER" and offer.waiver_percentage > l1_limit:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"L1_MANAGER approval limit is {l1_limit}%; escalate {offer.waiver_percentage}% waiver to ADMIN."
+            )
 
     if body.decision == "REJECTED":
         if not body.rejection_reason or len(body.rejection_reason.strip()) < 5:
