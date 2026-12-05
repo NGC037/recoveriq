@@ -10,3 +10,4 @@ from app.models.settlement import SettlementOffer
 from app.models.agency import RecoveryAgency, AgentCertification
 from app.models.grievance import GrievanceTicket
 from app.models.policy import CompliancePolicy
+from app.models.intake import ImportBatch, LmsReconciliationRecord

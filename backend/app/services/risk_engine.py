@@ -16,7 +16,7 @@ def calculate_risk_and_channel(
 
     # Normalize each factor to 0-100
     s_dpd = min(100.0, (loan.dpd / 120.0) * 100.0)
-    s_amt = min(100.0, (loan.overdue_amount / 100000.0) * 100.0)
+    s_amt = min(100.0, (float(loan.overdue_amount) / 100000.0) * 100.0)
     s_emi = min(100.0, (loan.missed_emi_count / 5.0) * 100.0)
     s_ptp = min(100.0, broken_ptp_count * 40.0)
     s_contact = min(100.0, failed_contact_count * 25.0)
